@@ -13,14 +13,17 @@ struct KnowhereConfig {
 };
 }  // namespace knowhere
 
-int generate_pq_pivots(const float*, size_t, unsigned, unsigned, unsigned, unsigned, std::string, bool);
+int
+generate_pq_pivots(const float*, size_t, unsigned, unsigned, unsigned, unsigned, std::string, bool);
 template <typename T>
-int generate_pq_data_from_pivots(std::string, unsigned, unsigned, std::string, std::string);
+int
+generate_pq_data_from_pivots(std::string, unsigned, unsigned, std::string, std::string);
 template <typename T>
-void gen_random_slice(std::string, double, std::unique_ptr<float[]>&, size_t&, size_t&,
-                      std::vector<uint32_t>*);
+void
+gen_random_slice(std::string, double, std::unique_ptr<float[]>&, size_t&, size_t&, std::vector<uint32_t>*);
 
-int main(int argc, char** argv) {
+int
+main(int argc, char** argv) {
     try {
         if (argc < 4)
             throw std::runtime_error(
@@ -44,16 +47,18 @@ int main(int argc, char** argv) {
             std::ofstream result(dest, std::ios::binary);
             result.write(reinterpret_cast<const char*>(ids.data()), ids.size() * sizeof(uint32_t));
             result.close();
-            if (!result) throw std::runtime_error("Writing training IDs failed");
+            if (!result)
+                throw std::runtime_error("Writing training IDs failed");
             return 0;
         }
-        if (argc < 5) throw std::runtime_error("Missing PQ width");
+        if (argc < 5)
+            throw std::runtime_error("Missing PQ width");
         unsigned width = std::stoul(argv[4]);
-        if (width != 48 && width != 56) throw std::runtime_error("PQ width must be 48 or 56");
+        if (width != 48 && width != 56)
+            throw std::runtime_error("PQ width must be 48 or 56");
         auto pivots = dest + "_pq_pivots.bin";
         if (command == "encode" && argc == 5)
-            return generate_pq_data_from_pivots<float>(base, 256, width, pivots,
-                                                       dest + "_pq_compressed.bin");
+            return generate_pq_data_from_pivots<float>(base, 256, width, pivots, dest + "_pq_compressed.bin");
         if (command != "train" || argc != 6)
             throw std::runtime_error("Invalid PQ command or missing sample file");
         std::ifstream input(argv[5], std::ios::binary | std::ios::ate);

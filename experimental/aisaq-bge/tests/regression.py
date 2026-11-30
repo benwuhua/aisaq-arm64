@@ -11,6 +11,98 @@ import sys
 import tempfile
 
 
+def check_overlap(run, args, root):
+    rows, first, query_count = 96, 2**32 - 2, 64
+    graph = bytearray((rows + 1) * 4096)
+    struct.pack_into("<8sIIQQQ", graph, 0, b"BGELAY03", 64, 40, rows, first, first)
+    for row in range(rows):
+        start = (row + 1) * 4096
+        neighbors = range(row + 1, min(row + 9, rows))
+        graph[start : start + 5] = (first + row).to_bytes(5, "little")
+        struct.pack_into("<BBBff", graph, start + 5, 0x4B, len(neighbors), 64, row, 0)
+        for slot, node in enumerate(neighbors):
+            edge = start + 1040 + 5 * slot
+            graph[edge : edge + 5] = (first + node).to_bytes(5, "little")
+    (root / "overlap.graph").write_bytes(graph)
+    vectors = b"".join(struct.pack("<f", i) * 1024 for i in range(rows))
+    (root / "overlap.fp32").write_bytes(vectors)
+    (root / "overlap.base").write_bytes(struct.pack("<II", rows, 1024) + vectors)
+    run(args.pack, "fp16-pool", "overlap.base", "overlap.fp16")
+    queries = [(.25, 47.5, 94.75)[i % 3] for i in range(query_count)]
+    (root / "overlap.q").write_bytes(
+        struct.pack("<II", query_count, 1024) + b"".join(struct.pack("<f", q) * 1024 for q in queries)
+    )
+    variants = [
+        ("G0", "off", ".7", 4, 4),
+        ("G1", "shared", ".7", 4, 4),
+        ("G2-early", "extra", ".5", 4, 6),
+        ("G2-middle", "extra", ".7", 4, 6),
+        ("G2-late", "extra", ".85", 4, 6),
+        ("G3", "off", ".7", 6, 6),
+        ("no-work-after-gate", "extra", "1", 4, 6),
+    ]
+    for fmt, cap in (("fp16", 16), ("fp16", 50), ("fp32", 50)):
+        reference = None
+        for name, mode, alpha, width, total in variants:
+            enabled = mode != "off"
+            out = root / f"{fmt}-{cap}-{name}"
+            cfg = {
+                "ANN_LAYOUT": "sq64", "ANN_LAYOUT_FILE": str(root / "overlap.graph"),
+                "ANN_LAYOUT_PIVOTS": str(args.pivots), "ANN_SCHEDULE": "rolling", "ANN_BLOCK_PAGES": "1",
+                "ANN_THREADS": "32" if cap == 50 else "4", "ANN_WIDTH": str(width),
+                "ANN_HOT_IDS": "", "ANN_WINDOW": str(out) + ".window",
+                "RR_C": str(cap), "RR_WIDTH": "2", "RR_FORMAT": fmt, "RR_FIRST_ID": str(first),
+                "RR_POOL": str(root / f"overlap.{fmt}"), "RR_SCHEDULE": "rolling",
+                "RR_PREFETCH": mode, "RR_PREFETCH_ALPHA": alpha, "RR_PREFETCH_VERIFY": str(int(enabled)),
+            }
+            result = run(args.search, "search", "overlap.q", "unused", rows, out, 0, 0, overrides=cfg)
+            assert f" verified_queries={query_count if enabled else 0} " in result.stdout
+            outputs = tuple(Path(str(out) + suffix).read_bytes() for suffix in ("_ids.i64", "_distances.f32"))
+            if reference is None:
+                reference = outputs
+            assert outputs == reference, (fmt, cap, name)
+            with open(str(out) + "_queries.csv") as file:
+                counters = list(csv.DictReader(file))
+            assert len(counters) == query_count
+            issued_total = useful_total = 0
+            for item in counters:
+                issued = int(item["prefetch_issued"])
+                useful = int(item["prefetch_ready"]) + int(item["prefetch_inflight"])
+                reads = int(item["rerank_reads"])
+                assert 0 <= useful <= issued <= cap == int(item["rerank_candidates"])
+                assert reads == cap + issued - useful
+                assert int(item["total_io_peak"]) <= total and int(item["rerank_peak"]) <= 2
+                actual_bytes = int(item["rerank_bytes"]) // reads
+                assert actual_bytes in ((2048, 4096) if fmt == "fp16" else (4096,))
+                if fmt == "fp16" and args.expect_half_read:
+                    assert actual_bytes == args.expect_half_read
+                issued_total += issued
+                useful_total += useful
+            if enabled and name != "no-work-after-gate":
+                assert useful_total > 0, (fmt, cap, name)
+            else:
+                assert issued_total == 0
+            print(f"{fmt} C={cap} {name}: {query_count} exact, {useful_total}/{issued_total} useful, cap {total}")
+
+    for name, overrides, message in (
+        ("missing-schedule", {"ANN_SCHEDULE": None}, "ANN_SCHEDULE must be batch or rolling"),
+        ("zero-alpha", {"RR_PREFETCH_ALPHA": "0"}, "RR_PREFETCH_ALPHA must be in (0, 1]"),
+    ):
+        out = root / name
+        rejected = run(
+            args.search, "search", "overlap.q", "unused", rows, out, 0, 0,
+            overrides=cfg | {"ANN_WINDOW": str(out) + ".window"} | overrides, success=False,
+        )
+        assert rejected.returncode == 1 and message in rejected.stderr
+
+    if args.scheduler_test:
+        reused = run(
+            args.scheduler_test, root / "overlap.graph", args.pivots, root / "overlap.fp32",
+            overrides=cfg | {"ANN_SCHEDULE": "rolling", "RR_FORMAT": "fp32"},
+        )
+        print(reused.stdout.strip())
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("pack", "search", "pivots"):
@@ -26,16 +118,18 @@ def main():
     for k in (48, 56):
         parser.add_argument(f"--pivots{k}", type=lambda p: Path(p).resolve())
     parser.add_argument("--rerank-test", type=lambda p: Path(p).resolve())
+    parser.add_argument("--scheduler-test", type=lambda p: Path(p).resolve())
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(dir=args.work) as tmp:
         root = Path(tmp)
         env = dict(os.environ, ANN_IO_BACKEND=args.backend, OMP_NUM_THREADS="2")
 
         def run(*cmd, overrides=None, success=True):
+            config = env | (overrides or {})
             rc = subprocess.run(
                 [str(x) for x in cmd],
                 cwd=root,
-                env=env | (overrides or {}),
+                env={key: value for key, value in config.items() if value is not None},
                 capture_output=True,
                 text=True,
             )
@@ -161,6 +255,8 @@ def main():
             if args.expect_half_read:
                 assert read_size == args.expect_half_read
             assert int(sched["submitted"]) == int(sched["reaped"]) and 6 < int(sched["peak_depth"]) <= 9
+        if args.backend == "uring":
+            check_overlap(run, args, root)
         oversized = root / "oversized-hot"
         for entries in (4081, 65536):
             with oversized.open("wb") as stream:

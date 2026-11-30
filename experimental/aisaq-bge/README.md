@@ -95,7 +95,48 @@ All three streams are headerless and in row order. Each vector is 1,024 little-e
 
 ## Rerank pools and scheduling
 
-`RR_C` is the maximum number of graph candidates read per query. Values from 1 through L are supported, and zero disables reranking. Only returned candidates are read and ranked. If fewer than ten exist, remaining IDs are −1 with infinite distance. `RR_WIDTH` bounds simultaneous rerank reads independently of the graph window. `RR_SCHEDULE=rolling` (default) scores each harvested completion and refills free slots. Use `batch` to wait for an entire group. Both policies start after traversal has finalized the candidate list.
+`RR_C` is the maximum number of graph candidates ranked per query. Values from 1 through L are supported, and zero disables reranking. If fewer than ten exist, remaining IDs are −1 with infinite distance. `RR_WIDTH` sets the credit budget for issuing tail rerank reads. `RR_SCHEDULE=rolling` (default) scores each harvested completion and refills free slots. Use `batch` to wait for an entire group. With `RR_PREFETCH=off` (default), the graph and reranker use separate queues and all rerank reads start after traversal.
+
+#### Graph-overlapped reranking
+
+On single-page compact rolling search with `ANN_IO_BACKEND=uring` and no query grouping, set
+`RR_PREFETCH=shared` to lend one of the graph's I/O credits to rerank. Set `extra` for two additional
+credits. Both share the graph's ring and use it for the remaining tail reads. Set `RR_PREFETCH_ALPHA`
+to a value greater than 0 and at most 1 (default 0.7). Prefetch starts after `ceil(alpha * L)` graph
+expansions, only takes currently leading expanded candidates, and issues at most `RR_C` speculative
+reads per query.
+Only the final graph candidates participate in reranking. `rerank_us` measures the tail. A prefetch
+that is still in flight holds its slot and a tail credit until completion, and missing candidates can
+use the remaining credits while those reads finish. The query CSV reports the
+number of events issued, the final candidates observed ready or in flight at the graph cutoff, and
+the maximum combined I/O depth.
+
+Run the paired SSD benchmark after placing the R40 graph and exact pool on the same NVMe filesystem.
+Use the same query fbin, DiskANN truth file, static hot list and PQ pivots for all configurations:
+
+```sh
+python3 tools/bench_rerank_overlap.py --search build/search \
+  --graph "$R40_GRAPH" --pivots "$PQ_PIVOTS" --pool "$FP16_POOL" \
+  --queries "$QUERY_FBIN" --truth "$TRUTH_BIN" --hot-ids "$HOT_IDS" \
+  --lock "$BENCHMARK_LOCK" --output "$NEW_OUTPUT_DIR"
+```
+
+The defaults run C=16/50, W=4 for G0/G1/G2 and W=6 for G3, alpha=0.5/0.7/0.85 for G2,
+4/32 threads, L=325, five interleaved rounds, and a 64 MiB cgroup. The default CPU set is 96–127
+and the default block device is `nvme0n1`. An FP32 comparison can use `--format fp32` and
+`--pool-offset 4096 --pool-stride 8192` with the original 8 KiB graph as the exact pool.
+`runs.csv` retains per-round recall, P50/P99 and the graph/tail breakdown, NVMe and process read
+bytes, cgroup and I/O peaks, and the number of result rows differing from paired G0.
+`summary.csv` uses medians, with NVMe deltas calculated within paired rounds.
+
+Each overlap configuration also has a separate `RR_PREFETCH_VERIFY=1` pass. It checks the top ten
+IDs and distances byte for byte against serial reranking of that query's identical final candidates.
+These passes are excluded from performance figures. Completion order can change the graph path in
+rolling search, especially between W=4 and W=6, so the end-to-end G0 difference count is reported
+separately. Coverage is useful ready or in-flight requests divided by final candidates. Usefulness is
+the same numerator divided by prefetch requests. Thresholds are 70% coverage, 80% usefulness and
+strictly less than 2% additional NVMe bytes. P99 and equivalence of the achieved recall remain
+separate deployment decisions.
 
 For an FP16 rerank pool, first materialize the complete row-major file.
 
@@ -109,7 +150,7 @@ unset RR_OFFSET RR_STRIDE
 
 ## Reading a run
 
-The program reports QPS and nearest-rank P50/P99 on standard output. It writes raw top-ten IDs and distances, `_queries.csv` with per-query latency, graph reads, cache hits and rerank reads, and `.schedule.csv` with actual submissions, completions and peak depth. The per-query rerank columns include submitted bytes and peak depth. In the scheduler CSV, `getevents_calls` counts calls to the backend completion collector, including userspace CQ polls. `submit_calls` counts calls into the submission API. Use a separate syscall trace to measure actual kernel entries. The window file contains pre- and post-search block-device counters. `tools/report.py` requires NumPy and computes ties-aware Recall@10 and KiB/query, including rereads. Device counters include unrelated traffic on the same device, so keep it idle during measurement. Use [the reference configurations](reference/README.md) for the actual matched-recall depths and repeat counts.
+The program reports QPS and nearest-rank P50/P99 on standard output. It writes raw top-ten IDs and distances, `_queries.csv` with per-query latency, graph reads, cache hits and rerank reads, and `.schedule.csv` with actual submissions, completions and peak depth. The per-query rerank columns include submitted bytes and peak depth. In the scheduler CSV, `getevents_calls` counts collector calls that return graph completions and empty polls with graph reads outstanding. Calls that return only rerank completions are excluded. `submit_calls` counts calls into the submission API. Use a separate syscall trace to measure actual kernel entries. The window file contains pre- and post-search block-device counters. `tools/report.py` requires NumPy and computes ties-aware Recall@10 and KiB/query, including rereads. Device counters include unrelated traffic on the same device, so keep it idle during measurement. Use [the reference configurations](reference/README.md) for the actual matched-recall depths and repeat counts.
 
 
 ## Regression checks on ARM64 Linux
@@ -118,10 +159,10 @@ Use the configured build and runtime paths for these checks.
 
 ```bash
 python3 tests/test_hot_ids.py
-g++ -std=c++17 -O2 -Isrc -march=armv8.2-a -DAISAQ_HAVE_URING tests/rerank.cpp -luring -laio -o build/test-rerank
+AISAQ_BUILD_TESTS=1 ./build.sh
 for backend in libaio uring; do
     python3 tests/regression.py build/pack build/search "${PREFIX}_pq_pivots.bin" \
-        --backend "$backend" --rerank-test build/test-rerank
+        --backend "$backend" --rerank-test build/test-rerank --scheduler-test build/test-scheduler-reuse
 done
 ```
 

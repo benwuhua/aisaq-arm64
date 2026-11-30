@@ -30,3 +30,8 @@ link=(-L"$lib" -Wl,-rpath,"$lib" -Wl,-rpath-link,"$lib" -lknowhere)
 "$compiler" "${common[@]}" "${includes[@]}" "$here/src/runner.cpp" "$here/src/scheduler.cpp" "${link[@]}" -laio "${uring[@]}" -o "$out/search"
 "$compiler" "${common[@]}" "$here/src/pack.cpp" -o "$out/pack"
 "$compiler" "${common[@]}" "$here/src/pq.cpp" "${link[@]}" -o "$out/pq"
+if [[ ${AISAQ_BUILD_TESTS:-0} == 1 ]]; then
+    "$compiler" "${common[@]}" "${includes[@]}" "$here/tests/rerank.cpp" -laio "${uring[@]}" -o "$out/test-rerank"
+    "$compiler" "${common[@]}" "${includes[@]}" "$here/tests/scheduler_reuse.cpp" "$here/src/scheduler.cpp" \
+        "${link[@]}" -laio "${uring[@]}" -o "$out/test-scheduler-reuse"
+fi

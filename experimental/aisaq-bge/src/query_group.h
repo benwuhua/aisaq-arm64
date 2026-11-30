@@ -1,9 +1,11 @@
 #pragma once
-#include "direct_reads.h"
 #include <ucontext.h>
+
 #include <chrono>
 #include <exception>
 #include <functional>
+
+#include "direct_reads.h"
 
 // Each lane is a separate closed-loop query stream. Only a wait for missing
 // completions yields. The worker submits everything already prepared by runnable
@@ -33,20 +35,24 @@ class QueryGroup final : public SharedReadQueue {
     unsigned current_ = 0, prepared_ = 0, inflight_ = 0;
     SubmissionTotals totals_{};
     bool batch_;
-    void flush() {
+    void
+    flush() {
         if (!prepared_)
             return;
         auto start = std::chrono::steady_clock::now();
         totals_.calls += ring_.submit();
         totals_.nanoseconds +=
-            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start)
-                .count();
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
         totals_.sqes += prepared_;
         inflight_ += prepared_;
         prepared_ = 0;
     }
-    static QueryGroup& active() { return *static_cast<QueryGroup*>(active_read_queue); }
-    static void dispatch() {
+    static QueryGroup&
+    active() {
+        return *static_cast<QueryGroup*>(active_read_queue);
+    }
+    static void
+    dispatch() {
         auto& group = active();
         try {
             group.body_();
@@ -57,7 +63,8 @@ class QueryGroup final : public SharedReadQueue {
         group.lanes_[group.current_].finished = true;
         // Returning through uc_link resumes the driver on this same OS thread.
     }
-    void reap(unsigned min) {
+    void
+    reap(unsigned min) {
         ring_.reap(min, events_);
         for (unsigned token : events_) {
             auto& owner = owners_.at(token);
@@ -70,14 +77,13 @@ class QueryGroup final : public SharedReadQueue {
         }
     }
 
-  public:
+ public:
     QueryGroup(unsigned count, unsigned width, bool batch)
         : lanes_(count), ring_(count * width, 4096, true), owners_(count * width), batch_(batch) {
-        for (unsigned i = 0; i < owners_.size(); ++i)
-            free_.push_back(i);
+        for (unsigned i = 0; i < owners_.size(); ++i) free_.push_back(i);
     }
-    void stage(DirectReads* source, unsigned slot, int fd, uint32_t bytes, uint64_t offset,
-               uint8_t* destination) override {
+    void
+    stage(DirectReads* source, unsigned slot, int fd, uint32_t bytes, uint64_t offset, uint8_t* destination) override {
         if (free_.empty())
             throw std::logic_error("combined per-query credits exceeded");
         auto token = free_.back();
@@ -86,18 +92,21 @@ class QueryGroup final : public SharedReadQueue {
         ring_.prepare_into(token, fd, bytes, offset, destination);
         ++prepared_;
     }
-    void logical_flush() override {
+    void
+    logical_flush() override {
         if (!batch_)
             flush();
     }
-    void wait_for(DirectReads* source, unsigned minimum) override {
+    void
+    wait_for(DirectReads* source, unsigned minimum) override {
         auto& lane = lanes_[current_];
         lane.waiting = source;
         lane.minimum = minimum;
         if (swapcontext(&lane.context, &driver_) < 0)
             throw std::runtime_error("could not yield query lane");
     }
-    SubmissionTotals run(std::function<void()> body) {
+    SubmissionTotals
+    run(std::function<void()> body) {
         if (active_read_queue || inflight_ || prepared_)
             throw std::logic_error("dirty group state");
         body_ = std::move(body);

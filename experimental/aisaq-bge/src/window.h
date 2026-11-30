@@ -7,7 +7,8 @@
 #include <stdexcept>
 #include <string>
 
-static void capture_window() {
+static void
+capture_window() {
     const char* prefix = std::getenv("ANN_WINDOW");
     const char* device = std::getenv("ANN_BLOCK_DEVICE");
     std::string name = device ? device : "nvme0n1";
@@ -28,5 +29,6 @@ static void capture_window() {
     std::ofstream cpu(std::string(prefix) + ".cpu", std::ios::app);
     cpu << usage.ru_utime.tv_sec * 1000000LL + usage.ru_utime.tv_usec << ' '
         << usage.ru_stime.tv_sec * 1000000LL + usage.ru_stime.tv_usec << '\n';
-    if (!out || !cpu) throw std::runtime_error("Could not write counter window");
+    if (!out || !cpu)
+        throw std::runtime_error("Could not write counter window");
 }

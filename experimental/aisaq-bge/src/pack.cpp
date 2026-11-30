@@ -1,14 +1,16 @@
-#include "compact_format.h"
 #include <arm_neon.h>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
 #include <vector>
+
+#include "compact_format.h"
 
 using compact::load;
 using compact::store;
@@ -18,8 +20,9 @@ struct View {
     uint64_t size;
     explicit View(const char* path) {
         int fd = open(path, O_RDONLY | O_CLOEXEC);
-        struct stat st{};
-        if (fd < 0) throw std::runtime_error(path);
+        struct stat st {};
+        if (fd < 0)
+            throw std::runtime_error(path);
         if (fstat(fd, &st) || st.st_size <= 0) {
             close(fd);
             throw std::runtime_error(path);
@@ -27,9 +30,12 @@ struct View {
         size = st.st_size;
         data = static_cast<const uint8_t*>(mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0));
         close(fd);
-        if (data == MAP_FAILED) throw std::runtime_error("could not map input");
+        if (data == MAP_FAILED)
+            throw std::runtime_error("could not map input");
     }
-    ~View() { munmap(const_cast<uint8_t*>(data), size); }
+    ~View() {
+        munmap(const_cast<uint8_t*>(data), size);
+    }
 };
 
 class Output {
@@ -42,35 +48,45 @@ class Output {
         : path_(path),
           tmp_(path_ + ".partial"),
           fd_(open(tmp_.c_str(), O_WRONLY | O_EXCL | O_CREAT | O_CLOEXEC, 0600)) {
-        if (fd_ < 0) throw std::runtime_error("cannot create " + tmp_);
+        if (fd_ < 0)
+            throw std::runtime_error("cannot create " + tmp_);
     }
     ~Output() {
-        if (fd_ >= 0) close(fd_);
-        if (!published_) unlink(tmp_.c_str());
+        if (fd_ >= 0)
+            close(fd_);
+        if (!published_)
+            unlink(tmp_.c_str());
     }
-    void append(const void* buf, size_t size) {
+    void
+    append(const void* buf, size_t size) {
         auto p = static_cast<const uint8_t*>(buf);
         while (size) {
             auto n = write(fd_, p, size);
-            if (n < 0 && errno == EINTR) continue;
-            if (n <= 0) throw std::runtime_error("incomplete output write");
+            if (n < 0 && errno == EINTR)
+                continue;
+            if (n <= 0)
+                throw std::runtime_error("incomplete output write");
             p += n;
             size -= n;
         }
     }
-    void finish() {
+    void
+    finish() {
         if (fdatasync(fd_) || link(tmp_.c_str(), path_.c_str()))
             throw std::runtime_error("could not publish output (destination must be new)");
-        if (unlink(tmp_.c_str())) throw std::runtime_error("could not remove temporary output name");
+        if (unlink(tmp_.c_str()))
+            throw std::runtime_error("could not remove temporary output name");
         published_ = true;
     }
 };
 
-static void half_row(const float* row, uint8_t* dst) {
+static void
+half_row(const float* row, uint8_t* dst) {
     for (unsigned i = 0; i < 1024; i += 4)
         vst1_f16(reinterpret_cast<float16_t*>(dst) + i, vcvt_f16_f32(vld1q_f32(row + i)));
 }
-static void sq_row(const float* row, uint8_t* dst) {
+static void
+sq_row(const float* row, uint8_t* dst) {
     float32x4_t lo = vld1q_f32(row), hi = lo;
     for (unsigned i = 4; i < 1024; i += 4) {
         auto v = vld1q_f32(row + i);
@@ -88,9 +104,11 @@ static void sq_row(const float* row, uint8_t* dst) {
         vst1_u8(dst + 16 + i, vqmovn_u16(vcombine_u16(quantize(i), quantize(i + 4))));
 }
 static constexpr unsigned batch = 2048;
-static void pack_half_pool(const View& base, const char* path, bool raw) {
+static void
+pack_half_pool(const View& base, const char* path, bool raw) {
     const unsigned offset = raw ? 0 : 8;
-    if (base.size < offset) throw std::runtime_error("short FP32 pool");
+    if (base.size < offset)
+        throw std::runtime_error("short FP32 pool");
     uint64_t rows = raw ? base.size / 4096 : load<uint32_t>(base.data);
     if (!rows || rows > compact::id_limit || (!raw && load<uint32_t>(base.data + 4) != 1024) ||
         base.size != offset + rows * 4096)
@@ -105,16 +123,16 @@ static void pack_half_pool(const View& base, const char* path, bool raw) {
         int n = std::min<uint64_t>(rows - start, batch);
 #pragma omp parallel for schedule(static)
         for (int j = 0; j < n; ++j)
-            half_row(reinterpret_cast<const float*>(base.data + offset + (start + j) * 4096),
-                     buf.data() + j * 2048);
+            half_row(reinterpret_cast<const float*>(base.data + offset + (start + j) * 4096), buf.data() + j * 2048);
         out.append(buf.data(), n * 2048);
     }
-    if (rows % 2) out.append(header.data() + 2048, 2048);
+    if (rows % 2)
+        out.append(header.data() + 2048, 2048);
     out.finish();
 }
 
-static void pack(const compact::Geometry& g, const View& vectors, const View& codes, const View* adjacency,
-                 const char* path) {
+static void
+pack(const compact::Geometry& g, const View& vectors, const View& codes, const View* adjacency, const char* path) {
     g.validate();
     const bool wide = adjacency != nullptr;
     const uint8_t* pq = codes.data + (wide ? 0 : 8);
@@ -161,30 +179,29 @@ static void pack(const compact::Geometry& g, const View& vectors, const View& co
                     break;
                 }
                 compact::put_id40(ids + 5 * e, id);
-                const auto* code =
-                    !wide && g.width == 64 ? src + 4228 + 64 * e : pq + (id - g.first) * g.width;
+                const auto* code = !wide && g.width == 64 ? src + 4228 + 64 * e : pq + (id - g.first) * g.width;
                 std::memcpy(neighbors + g.width * e, code, g.width);
             }
         }
         if (invalid < n)
-            throw std::runtime_error("invalid adjacency at node " +
-                                     std::to_string(g.first + start + invalid));
+            throw std::runtime_error("invalid adjacency at node " + std::to_string(g.first + start + invalid));
         out.append(buf.data(), size_t(n) * 4096);
     }
     out.finish();
 }
 // Keep Vamana's topology and its existing PQ codes. For uint8, bias=0 and scale=1
 // reproduce the source vector exactly. BGE uses the original graph's SQ8 vectors.
-static void pack_disk_sq(const View& disk, const View& pq, const View* sq, const char* path) {
+static void
+pack_disk_sq(const View& disk, const View& pq, const View* sq, const char* path) {
     if (disk.size < 4096 || pq.size < 8)
         throw std::runtime_error("short input");
     const auto n = load<uint64_t>(disk.data + 8), entry = load<uint64_t>(disk.data + 24);
     const auto stride = load<uint64_t>(disk.data + 32), per = load<uint64_t>(disk.data + 40);
     const unsigned vb = sq ? 4096 : 1024;
     if (!n || n > UINT32_MAX || entry >= n || load<uint64_t>(disk.data + 16) != 1024 ||
-        load<uint64_t>(disk.data + 48) != 0 || stride < vb + 4 || (stride - vb - 4) % 4 ||
-        stride > vb + 4 + 44 * 4 || per != 4096 / stride || load<uint32_t>(pq.data) != n ||
-        load<uint32_t>(pq.data + 4) != 64 || pq.size != 8 + 64 * n)
+        load<uint64_t>(disk.data + 48) != 0 || stride < vb + 4 || (stride - vb - 4) % 4 || stride > vb + 4 + 44 * 4 ||
+        per != 4096 / stride || load<uint32_t>(pq.data) != n || load<uint32_t>(pq.data + 4) != 64 ||
+        pq.size != 8 + 64 * n)
         throw std::runtime_error("invalid DiskANN geometry");
     const unsigned degree = (stride - vb - 4) / 4;
     const auto padded = (stride + 4095) / 4096 * 4096;
@@ -245,8 +262,7 @@ static void pack_disk_sq(const View& disk, const View& pq, const View* sq, const
         }
         if (invalid < len)
             throw std::runtime_error("bad input at " + std::to_string(start + invalid));
-        for (int i = 0; i < len; ++i)
-            ++counts[buf[4096 * i + 6]];
+        for (int i = 0; i < len; ++i) ++counts[buf[4096 * i + 6]];
         out.append(buf.data(), size_t(len) * 4096);
     }
     out.finish();
@@ -254,33 +270,36 @@ static void pack_disk_sq(const View& disk, const View& pq, const View* sq, const
         if (counts[i])
             std::printf("degree=%u nodes=%llu\n", i, (unsigned long long)counts[i]);
 }
-static unsigned parse_width(const char* arg) {
+static unsigned
+parse_width(const char* arg) {
     const std::string value(arg);
-    if (value == "48") return 48;
-    if (value == "56") return 56;
-    if (value == "64") return 64;
+    if (value == "48")
+        return 48;
+    if (value == "56")
+        return 56;
+    if (value == "64")
+        return 64;
     throw std::runtime_error("PQ width must be 48, 56 or 64");
 }
 
-int main(int argc, char** argv) try {
+int
+main(int argc, char** argv) try {
     if (argc == 5 && std::string(argv[1]) == "disk-sq64-u8") {
         pack_disk_sq(View(argv[2]), View(argv[3]), nullptr, argv[4]);
     } else if (argc == 6 && std::string(argv[1]) == "disk-sq64-template") {
         View sq(argv[4]);
         pack_disk_sq(View(argv[2]), View(argv[3]), &sq, argv[5]);
-    } else if (argc == 4 &&
-               (std::string(argv[1]) == "fp16-pool" || std::string(argv[1]) == "fp16-pool-raw")) {
+    } else if (argc == 4 && (std::string(argv[1]) == "fp16-pool" || std::string(argv[1]) == "fp16-pool-raw")) {
         pack_half_pool(View(argv[2]), argv[3], std::string(argv[1]) == "fp16-pool-raw");
     } else if (argc == 9 && std::string(argv[1]) == "wide") {
         View vec(argv[5]), edges(argv[6]), codes(argv[7]);
-        compact::Geometry g{parse_width(argv[2]), vec.size / 4096, std::stoull(argv[3]),
-                            std::stoull(argv[4])};
+        compact::Geometry g{parse_width(argv[2]), vec.size / 4096, std::stoull(argv[3]), std::stoull(argv[4])};
         pack(g, vec, codes, &edges, argv[8]);
     } else if (argc == 5) {
         View native(argv[2]), codes(argv[3]);
-        if (native.size < 4096 || codes.size < 8) throw std::runtime_error("short native header");
-        compact::Geometry g{parse_width(argv[1]), load<uint64_t>(native.data + 8), 0,
-                            load<uint64_t>(native.data + 24)};
+        if (native.size < 4096 || codes.size < 8)
+            throw std::runtime_error("short native header");
+        compact::Geometry g{parse_width(argv[1]), load<uint64_t>(native.data + 8), 0, load<uint64_t>(native.data + 24)};
         g.validate();
         if (g.rows > UINT32_MAX || load<uint64_t>(native.data + 16) != 1024 ||
             load<uint64_t>(native.data + 32) != 6276 || load<uint64_t>(native.data + 40) != 0 ||

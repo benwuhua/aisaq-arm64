@@ -1,10 +1,11 @@
 // Single-core comparison of distance kernels with identical FP32 accumulation.
-#include "l2_neon.h"
 #include <array>
 #include <chrono>
 #include <cstdio>
 #include <random>
 #include <vector>
+
+#include "l2_neon.h"
 
 struct Row {
     std::array<uint8_t, 1024> sq;
@@ -12,10 +13,10 @@ struct Row {
 };
 static constexpr float lo = -.375f, scale = .003125f;
 // Keep the intermediate buffer visible to the caller, as in the old expand path.
-__attribute__((noinline)) static void materialize(const Row& row, bool half, float* dst) {
+__attribute__((noinline)) static void
+materialize(const Row& row, bool half, float* dst) {
     if (half) {
-        for (unsigned i = 0; i < 1024; i += 4)
-            vst1q_f32(dst + i, vcvt_f32_f16(vld1_f16(row.fp.data() + i)));
+        for (unsigned i = 0; i < 1024; i += 4) vst1q_f32(dst + i, vcvt_f32_f16(vld1_f16(row.fp.data() + i)));
     } else {
         for (unsigned i = 0; i < 1024; i += 8) {
             auto b = vmovl_u8(vld1_u8(row.sq.data() + i));
@@ -26,7 +27,8 @@ __attribute__((noinline)) static void materialize(const Row& row, bool half, flo
         }
     }
 }
-int main() {
+int
+main() {
     std::mt19937 gen(117);
     std::uniform_real_distribution<float> sample(-1.f, 1.f);
     std::array<float, 1024> query;
@@ -55,8 +57,7 @@ int main() {
                         }
                     }
                 }
-                auto ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - start)
-                              .count();
+                auto ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - start).count();
                 std::printf("%u,%s,%s,%.3f,%.9f\n", r, h ? "FP16" : "SQ8", fuse ? "fused" : "buffer",
                             ns / (64 * rows.size()), total);
             }

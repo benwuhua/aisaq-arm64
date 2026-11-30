@@ -173,6 +173,87 @@ static void pack(const compact::Geometry& g, const View& vectors, const View& co
     }
     out.finish();
 }
+// Keep Vamana's topology and its existing PQ codes. For uint8, bias=0 and scale=1
+// reproduce the source vector exactly. BGE uses the original graph's SQ8 vectors.
+static void pack_disk_sq(const View& disk, const View& pq, const View* sq, const char* path) {
+    if (disk.size < 4096 || pq.size < 8)
+        throw std::runtime_error("short input");
+    const auto n = load<uint64_t>(disk.data + 8), entry = load<uint64_t>(disk.data + 24);
+    const auto stride = load<uint64_t>(disk.data + 32), per = load<uint64_t>(disk.data + 40);
+    const unsigned vb = sq ? 4096 : 1024;
+    if (!n || n > UINT32_MAX || entry >= n || load<uint64_t>(disk.data + 16) != 1024 ||
+        load<uint64_t>(disk.data + 48) != 0 || stride < vb + 4 || (stride - vb - 4) % 4 ||
+        stride > vb + 4 + 44 * 4 || per != 4096 / stride || load<uint32_t>(pq.data) != n ||
+        load<uint32_t>(pq.data + 4) != 64 || pq.size != 8 + 64 * n)
+        throw std::runtime_error("invalid DiskANN geometry");
+    const unsigned degree = (stride - vb - 4) / 4;
+    const auto padded = (stride + 4095) / 4096 * 4096;
+    if (disk.size != 4096 + (per ? (n + per - 1) / per * 4096 : n * padded))
+        throw std::runtime_error("wrong DiskANN file length");
+    compact::Geometry geom{64, n, 0, entry};
+    geom.max_degree = degree;
+    compact::Geometry source;
+    if (sq) {
+        source = compact::Geometry::decode(sq->data, sq->size);
+        if (source.rows != n || source.first || source.external_ids || source.width != 64)
+            throw std::runtime_error("SQ template geometry mismatch");
+    }
+    Output out(path);
+    std::array<uint8_t, 4096> h{};
+    geom.encode(h.data());
+    std::memcpy(h.data() + 64, pq.data + 8 + 64 * entry, 64);
+    out.append(h.data(), 4096);
+    std::vector<uint8_t> buf(batch * 4096);
+    std::vector<uint64_t> counts(degree + 1);
+    for (uint64_t start = 0; start < n; start += batch) {
+        int len = std::min<uint64_t>(batch, n - start), invalid = len;
+#pragma omp parallel for schedule(static) reduction(min : invalid)
+        for (int i = 0; i < len; ++i) {
+            auto id = start + i;
+            const auto* record = disk.data + 4096 + (per ? id / per * 4096 + id % per * stride : id * padded);
+            const unsigned count = load<uint32_t>(record + vb);
+            auto* dst = buf.data() + 4096 * i;
+            if (count > degree) {
+                invalid = std::min(invalid, i);
+                continue;
+            }
+            std::memset(dst, 0, 4096);
+            compact::put_id40(dst, id);
+            dst[5] = 0x4b;
+            dst[6] = count;
+            dst[7] = 64;
+            if (sq) {
+                const auto* t = sq->data + 4096 * (id + 1);
+                if (compact::id40(t) != id || t[5] != 0x4b || t[7] != 64) {
+                    invalid = std::min(invalid, i);
+                    continue;
+                }
+                std::memcpy(dst + 8, t + 8, 1032);
+            } else {
+                store(dst + 12, 1.0f);
+                std::memcpy(dst + 16, record, 1024);
+            }
+            for (unsigned j = 0; j < count; ++j) {
+                uint64_t neighbor = load<uint32_t>(record + vb + 4 + 4 * j);
+                if (neighbor >= n) {
+                    invalid = std::min(invalid, i);
+                    break;
+                }
+                compact::put_id40(dst + 1040 + 5 * j, neighbor);
+                std::memcpy(dst + 1040 + 5 * degree + 64 * j, pq.data + 8 + 64 * neighbor, 64);
+            }
+        }
+        if (invalid < len)
+            throw std::runtime_error("bad input at " + std::to_string(start + invalid));
+        for (int i = 0; i < len; ++i)
+            ++counts[buf[4096 * i + 6]];
+        out.append(buf.data(), size_t(len) * 4096);
+    }
+    out.finish();
+    for (unsigned i = 0; i < counts.size(); ++i)
+        if (counts[i])
+            std::printf("degree=%u nodes=%llu\n", i, (unsigned long long)counts[i]);
+}
 static unsigned parse_width(const char* arg) {
     const std::string value(arg);
     if (value == "48") return 48;
@@ -182,7 +263,13 @@ static unsigned parse_width(const char* arg) {
 }
 
 int main(int argc, char** argv) try {
-    if (argc == 4 && (std::string(argv[1]) == "fp16-pool" || std::string(argv[1]) == "fp16-pool-raw")) {
+    if (argc == 5 && std::string(argv[1]) == "disk-sq64-u8") {
+        pack_disk_sq(View(argv[2]), View(argv[3]), nullptr, argv[4]);
+    } else if (argc == 6 && std::string(argv[1]) == "disk-sq64-template") {
+        View sq(argv[4]);
+        pack_disk_sq(View(argv[2]), View(argv[3]), &sq, argv[5]);
+    } else if (argc == 4 &&
+               (std::string(argv[1]) == "fp16-pool" || std::string(argv[1]) == "fp16-pool-raw")) {
         pack_half_pool(View(argv[2]), argv[3], std::string(argv[1]) == "fp16-pool-raw");
     } else if (argc == 9 && std::string(argv[1]) == "wide") {
         View vec(argv[5]), edges(argv[6]), codes(argv[7]);

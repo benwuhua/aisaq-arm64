@@ -14,13 +14,16 @@
 #include <mutex>
 
 namespace schedio {
-constexpr size_t fields = 12, bins = 2002;
+constexpr size_t fields = 17, bins = 2002;
 using Histogram = std::array<uint64_t, bins>;
 struct QueryCounters {
     uint64_t values[fields]{};
     bool measure = false;
 };
-static thread_local QueryCounters current;
+static QueryCounters& query_counters() {
+    static thread_local std::array<QueryCounters, 8> all{};
+    return all.at(active_query_lane);
+}
 static thread_local Histogram* thread_histogram;
 static std::mutex hist_lock;
 static std::vector<std::unique_ptr<Histogram>> histograms;
@@ -36,6 +39,10 @@ struct Options {
     compact::Geometry graph;
     diskann::FixedChunkPQTable table;
     std::array<uint8_t, 64> entry_code{};
+    unsigned block = 1;
+    bool demand_pairs = false;
+    std::vector<uint32_t> entries;
+    std::vector<float> centers;
     int fd = -1;
     Options(const char* prefix, unsigned window) : width(window) {
         const char* schedule = std::getenv("ANN_SCHEDULE");
@@ -77,6 +84,38 @@ struct Options {
                     uint64_t(st.st_size) != 4096 + 8192 * graph.rows)
                     throw std::runtime_error("unexpected native BGE geometry");
             }
+            const std::string size = std::getenv("ANN_BLOCK_PAGES") ? std::getenv("ANN_BLOCK_PAGES") : "1";
+            if (size != "1" && size != "2" && size != "4")
+                throw std::runtime_error("invalid read block");
+            block = unsigned(std::stoul(size));
+            const char* policy = std::getenv("ANN_BLOCK_POLICY");
+            if (policy && std::string(policy) != "prefetch" && std::string(policy) != "demand")
+                throw std::runtime_error("unknown block policy");
+            demand_pairs = policy && std::string(policy) == "demand";
+            if (demand_pairs && block != 2)
+                throw std::runtime_error("demand pairs require a two-page window");
+            if (block != 1 && (!packed || !rolling))
+                throw std::runtime_error("block reads require compact rolling search");
+            const char* entry_ids = std::getenv("ANN_ENTRY_IDS");
+            const char* entry_centers = std::getenv("ANN_ENTRY_CENTERS");
+            if (entry_ids || entry_centers) {
+                if (!entry_ids || !entry_centers || !packed || graph.external_ids)
+                    throw std::runtime_error("invalid entry table");
+                std::ifstream ids(entry_ids, std::ios::binary), vectors(entry_centers, std::ios::binary);
+                uint32_t a[2]{}, b[2]{};
+                ids.read(reinterpret_cast<char*>(a), sizeof a);
+                vectors.read(reinterpret_cast<char*>(b), sizeof b);
+                if (!ids || !vectors || !a[0] || a[0] > 4096 || a[0] != b[0] || a[1] != 1 || b[1] != 1024)
+                    throw std::runtime_error("invalid centroid shapes");
+                entries.resize(a[0]);
+                centers.resize(size_t(a[0]) * 1024);
+                ids.read(reinterpret_cast<char*>(entries.data()), entries.size() * 4);
+                vectors.read(reinterpret_cast<char*>(centers.data()), centers.size() * 4);
+                if (!ids || !vectors || ids.peek() != EOF || vectors.peek() != EOF ||
+                    !std::all_of(entries.begin(), entries.end(),
+                                 [&](uint32_t id) { return graph.contains(id); }))
+                    throw std::runtime_error("invalid centroid entries");
+            }
             hot.load(fd, std::getenv("ANN_HOT_IDS"), packed ? &graph : nullptr);
         } catch (...) {
             close(fd);
@@ -116,34 +155,75 @@ struct Frontier {
         return true;
     }
 };
-enum class State { free, pending, ready };
+enum class State { free, pending, following, ready };
+class PageCache {
+    static constexpr unsigned capacity = 16;
+    std::array<uint64_t, capacity> keys;
+    std::vector<uint8_t> bytes;
+    unsigned next = 0;
+
+  public:
+    explicit PageCache(bool enabled) : bytes(enabled ? capacity * 4096 : 0) { reset(); }
+    void reset() {
+        keys.fill(UINT64_MAX);
+        next = 0;
+    }
+    bool take(uint64_t id, uint8_t* dst) {
+        for (unsigned i = 0; i < capacity; ++i)
+            if (keys[i] == id) {
+                std::memcpy(dst, bytes.data() + 4096 * i, 4096);
+                keys[i] = UINT64_MAX;
+                return true;
+            }
+        return false;
+    }
+    void put(uint64_t id, const uint8_t* src) {
+        for (auto key : keys)
+            if (key == id)
+                return;
+        keys[next] = id;
+        std::memcpy(bytes.data() + 4096 * next, src, 4096);
+        next = (next + 1) % capacity;
+    }
+};
 struct Slot {
-    uint64_t id = 0;
+    uint64_t id = 0, block_start = 0;
+    unsigned pages = 0, leader = 0;
     const uint8_t* hit = nullptr;
     State state = State::free;
 };
 struct Worker {
     DirectReads io;
+    PageCache cache;
+    std::vector<uint8_t> held;
+    uint8_t* hold(unsigned slot) { return held.data() + 4096 * slot; }
     std::vector<Slot> slots;
-    std::vector<unsigned> completions;
+    std::vector<unsigned> completions, selected;
     std::deque<unsigned> ready;
     tsl::robin_set<uint64_t> visited;
     std::vector<Node> ranked;
-    Worker(unsigned width, unsigned bytes) : io(width, bytes), slots(width) { completions.reserve(width); }
+    Worker(unsigned width, unsigned bytes, unsigned block)
+        : io(width, bytes * block), cache(block > 1), held(block > 1 ? width * 4096 : 0), slots(width) {
+        completions.reserve(width);
+        selected.reserve(width);
+    }
 };
-static thread_local std::unique_ptr<Worker> worker;
+static thread_local std::array<std::unique_ptr<Worker>, 8> workers;
 
 template <typename Score>
 static void traverse(const float* lut, uint64_t entry, float entry_dist, size_t limit, size_t k,
                      int64_t* ids, float* distances, diskann::QueryStats& stats, Score score) {
     const auto& opt = *options;
     const unsigned bytes = opt.packed ? 4096 : 8192;
-    if (!worker) worker = std::make_unique<Worker>(opt.width, bytes);
+    auto& worker = workers.at(active_query_lane);
+    if (!worker)
+        worker = std::make_unique<Worker>(opt.width, bytes, opt.block);
     auto& w = *worker;
-    auto& metric = current.values;
+    auto& metric = query_counters().values;
     Frontier frontier(limit);
     frontier.insert(entry, entry_dist);
     w.ranked.clear();
+    w.cache.reset();
     w.visited.clear();
     w.visited.insert(entry);
     unsigned pending = 0;
@@ -151,10 +231,23 @@ static void traverse(const float* lut, uint64_t entry, float entry_dist, size_t 
     uint64_t first = 0;
     auto fill = [&]() {
         unsigned chosen = 0, reads = 0;
-        for (unsigned s = 0; s < opt.width; ++s) {
+        w.selected.clear();
+        if (opt.demand_pairs) {
+            for (unsigned s = 0; s < opt.width; ++s) {
+                if (w.slots[s].state != State::free)
+                    continue;
+                if (!frontier.next(w.slots[s].id))
+                    break;
+                w.selected.push_back(s);
+            }
+        }
+        for (unsigned position = 0; position < (opt.demand_pairs ? w.selected.size() : opt.width);
+             ++position) {
+            unsigned s = opt.demand_pairs ? w.selected[position] : position;
             auto& slot = w.slots[s];
             if (slot.state != State::free) continue;
-            if (!frontier.next(slot.id)) break;
+            if (!opt.demand_pairs && !frontier.next(slot.id))
+                break;
             ++chosen;
             slot.hit = opt.hot.find(slot.id);
             if (slot.hit) {
@@ -162,8 +255,51 @@ static void traverse(const float* lut, uint64_t entry, float entry_dist, size_t 
                 w.ready.push_back(s);
                 ++stats.n_cache_hits;
             } else {
-                uint64_t offset = opt.packed ? opt.graph.offset(slot.id) : 4096 + 8192 * slot.id;
-                w.io.prepare(s, opt.fd, bytes, offset);
+                slot.block_start = slot.id;
+                slot.pages = 1;
+                if (opt.block > 1) {
+                    if (w.cache.take(slot.id, w.hold(s))) {
+                        slot.hit = w.hold(s);
+                        slot.state = State::ready;
+                        w.ready.push_back(s);
+                        ++metric[12];
+                        continue;
+                    }
+                    const auto row = slot.id - opt.graph.first;
+                    bool combine = true;
+                    if (opt.demand_pairs) {
+                        uint64_t partner = opt.graph.first + (row ^ 1);
+                        combine = !opt.hot.find(partner) &&
+                                  std::any_of(w.selected.begin(), w.selected.end(),
+                                              [&](unsigned index) { return w.slots[index].id == partner; });
+                    }
+                    if (combine) {
+                        slot.block_start = slot.id - row % opt.block;
+                        slot.pages = std::min<uint64_t>(opt.block,
+                                                        opt.graph.first + opt.graph.rows - slot.block_start);
+                    }
+                    unsigned other = 0;
+                    while (other < w.slots.size() &&
+                           (w.slots[other].state != State::pending || slot.id < w.slots[other].block_start ||
+                            slot.id - w.slots[other].block_start >= w.slots[other].pages))
+                        ++other;
+                    if (other < w.slots.size()) {
+                        slot.state = State::following;
+                        slot.leader = other;
+                        ++metric[13];
+                        continue;
+                    }
+                }
+                uint64_t offset = opt.packed ? opt.graph.offset(slot.block_start) : 4096 + 8192 * slot.id;
+                w.io.prepare(s, opt.fd, bytes * slot.pages, offset);
+                metric[14] += uint64_t(bytes / 4096) * slot.pages;
+                metric[15] += slot.pages - 1;
+                if (bytes * slot.pages == 4096)
+                    ++stats.n_4k;
+                if (bytes * slot.pages == 8192)
+                    ++stats.n_8k;
+                if (bytes * slot.pages == 12288)
+                    ++stats.n_12k;
                 slot.state = State::pending;
                 ++reads;
             }
@@ -184,7 +320,7 @@ static void traverse(const float* lut, uint64_t entry, float entry_dist, size_t 
                 ++metric[7];
             }
             stats.n_ios += reads;
-            (opt.packed ? stats.n_4k : stats.n_8k) += reads;
+
             if (opt.profile) {
                 pair = reads == 2;
                 first = 0;
@@ -207,15 +343,39 @@ static void traverse(const float* lut, uint64_t entry, float entry_dist, size_t 
                     first = observed;
                 else {
                     uint64_t gap = observed - first;
-                    if (current.measure && thread_histogram) {
+                    if (query_counters().measure && thread_histogram) {
                         size_t bin = gap ? std::min<uint64_t>(bins - 1, 1 + gap / 500) : 0;
                         ++(*thread_histogram)[bin];
                     }
                     first = 0;
                 }
             }
-            w.slots[s].state = State::ready;
+            auto& completed = w.slots[s];
+            completed.state = State::ready;
             w.ready.push_back(s);
+            if (opt.block > 1) {
+                const auto* data = w.io.buffer(s);
+                completed.hit = data + (completed.id - completed.block_start) * 4096;
+                for (unsigned i = 0; i < completed.pages; ++i) {
+                    auto id = completed.block_start + i;
+                    if (id == completed.id)
+                        continue;
+                    auto sibling = std::find_if(w.slots.begin(), w.slots.end(), [&](const Slot& candidate) {
+                        return candidate.state == State::following && candidate.leader == s &&
+                               candidate.id == id;
+                    });
+                    const auto* page = data + 4096 * i;
+                    if (sibling == w.slots.end()) {
+                        w.cache.put(id, page);
+                    } else {
+                        unsigned n = unsigned(sibling - w.slots.begin());
+                        std::memcpy(w.hold(n), page, 4096);
+                        sibling->hit = w.hold(n);
+                        sibling->state = State::ready;
+                        w.ready.push_back(n);
+                    }
+                }
+            }
             --pending;
             ++metric[1];
         }
@@ -228,12 +388,14 @@ static void traverse(const float* lut, uint64_t entry, float entry_dist, size_t 
         const uint8_t* node = slot.hit ? slot.hit : w.io.buffer(s);
         unsigned count =
             opt.packed ? opt.graph.check_record(node, slot.id) : compact::load<uint32_t>(node + 4096);
-        if (count > 32) throw std::runtime_error("invalid degree");
-        w.ranked.push_back({slot.id, score(node)});
+        if (count > opt.graph.max_degree)
+            throw std::runtime_error("invalid degree");
+        w.ranked.push_back({opt.packed ? opt.graph.external_id(node, slot.id) : slot.id, score(node)});
         ++stats.n_cmps;
+        ++metric[16];
         const auto* edges = node + (opt.packed ? 16 + opt.graph.vector_bytes() : 4100);
-        const auto* codes = edges + 32 * (opt.packed ? 5 : 4);
-        float pq[32];
+        const auto* codes = edges + opt.graph.max_degree * (opt.packed ? 5 : 4);
+        float pq[44];
         if (count) diskann::pq_dist_lookup(codes, count, opt.graph.width, lut, pq);
         for (unsigned j = 0; j < count; ++j) {
             uint64_t id =
@@ -287,15 +449,28 @@ void compact_search(const float* query, size_t k, size_t limit, int64_t* ids, fl
                     diskann::QueryStats& stats) {
     const auto start = schedio::now_ns();
     auto& opt = *schedio::options;
-    static thread_local std::vector<float> lut(256 * opt.graph.width);
+    static thread_local std::array<std::vector<float>, 8> tables;
+    auto& lut = tables.at(active_query_lane);
+    lut.resize(256 * opt.graph.width);
     opt.table.populate_chunk_distances(query, lut.data());
     float best;
     diskann::pq_dist_lookup(opt.entry_code.data(), 1, opt.graph.width, lut.data(), &best);
-    schedio::traverse(
-        lut.data(), opt.graph.entry, best, limit, k, ids, distances, stats, [&](const uint8_t* p) {
-            if (opt.graph.width != 64) return bge_l2::fp16(query, p + 16);
-            return bge_l2::sq8(query, p + 16, compact::load<float>(p + 8), compact::load<float>(p + 12));
-        });
+    uint64_t entry = opt.graph.entry;
+    if (!opt.entries.empty()) {
+        float nearest = std::numeric_limits<float>::infinity();
+        for (size_t i = 0; i < opt.entries.size(); ++i) {
+            float distance = bge_l2::fp32(query, opt.centers.data() + 1024 * i);
+            if (distance < nearest) {
+                nearest = distance;
+                entry = opt.entries[i];
+            }
+        }
+    }
+    schedio::traverse(lut.data(), entry, best, limit, k, ids, distances, stats, [&](const uint8_t* p) {
+        if (opt.graph.width != 64)
+            return bge_l2::fp16(query, p + 16);
+        return bge_l2::sq8(query, p + 16, compact::load<float>(p + 8), compact::load<float>(p + 12));
+    });
     stats.total_us = (schedio::now_ns() - start) / 1000.;
 }
 
@@ -354,8 +529,8 @@ void PQFlashAisaqIndex<float>::aisaq_cached_beam_search(
 
 extern "C" void schedule_reset(int, int measure) {
     using namespace schedio;
-    current = {};
-    current.measure = measure != 0;
+    query_counters() = {};
+    query_counters().measure = measure != 0;
     if (measure && options->profile && !thread_histogram) {
         std::lock_guard<std::mutex> guard(hist_lock);
         histograms.push_back(std::make_unique<Histogram>());
@@ -363,7 +538,8 @@ extern "C" void schedule_reset(int, int measure) {
     }
 }
 extern "C" void schedule_collect(double* values, size_t n) {
-    for (size_t i = 0; i < n; ++i) values[i] = i < schedio::fields ? schedio::current.values[i] : 0;
+    for (size_t i = 0; i < n; ++i)
+        values[i] = i < schedio::fields ? schedio::query_counters().values[i] : 0;
 }
 extern "C" void schedule_dump(const char* prefix) {
     using namespace schedio;

@@ -18,6 +18,9 @@ if [[ -z ${AISAQ_MARCH:-} ]] && grep -qw asimdhp /proc/cpuinfo && grep -qw asimd
     arch=armv8.2-a+fp16+dotprod
 fi
 common=(-std=c++17 -O3 -fopenmp "-march=$arch")
+if [[ ${AISAQ_SUBMIT_PROFILE:-0} == 1 ]]; then
+    common+=(-DAISAQ_SUBMIT_PROFILE)
+fi
 uring=()
 if [[ ${AISAQ_URING:-auto} != off ]] && command -v pkg-config >/dev/null && pkg-config --exists liburing; then
     read -r -a uring <<< "$(pkg-config --cflags --libs liburing)"

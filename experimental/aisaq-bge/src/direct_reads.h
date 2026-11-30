@@ -7,6 +7,7 @@
 #include <unistd.h>
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -15,12 +16,29 @@
 #include <string>
 #include <vector>
 
+struct KernelSubmitProfile {
+    uint64_t calls = 0, nanoseconds = 0;
+};
+inline thread_local KernelSubmitProfile kernel_submit_profile;
+class DirectReads;
+class SharedReadQueue {
+  public:
+    virtual void stage(DirectReads* source, unsigned slot, int fd, uint32_t bytes, uint64_t offset,
+                       uint8_t* destination) = 0;
+    virtual void logical_flush() = 0;
+    virtual void wait_for(DirectReads* source, unsigned minimum) = 0;
+    virtual ~SharedReadQueue() = default;
+};
+inline thread_local SharedReadQueue* active_read_queue = nullptr;
+inline thread_local unsigned active_query_lane = 0;
+
 // Each slot owns its aligned buffer until the caller consumes its completion.
 class DirectReads {
     struct Request {
         int fd;
         uint32_t bytes;
         uint64_t offset;
+        uint8_t* destination;
     };
     std::vector<Request> requests_;
     std::vector<unsigned> prepared_, saved_;
@@ -32,6 +50,7 @@ class DirectReads {
     size_t stride_;
     io_context_t aio_{};
     unsigned pending_ = 0;
+    bool shared_ = false;
 #ifdef AISAQ_HAVE_URING
     io_uring ring_{};
     bool ring_open_ = false, sqpoll_ = false;
@@ -95,13 +114,8 @@ class DirectReads {
 
  public:
     static constexpr unsigned max_width = 256;
-    DirectReads(unsigned width, size_t stride)
-        : requests_(width),
-          blocks_(width),
-          pointers_(width),
-          events_(width),
-          busy_(width),
-          stride_(stride) {
+    DirectReads(unsigned width, size_t stride, bool dedicated = false)
+        : requests_(width), blocks_(width), pointers_(width), events_(width), busy_(width), stride_(stride) {
         if (!width || width > max_width || !stride || stride % 4096)
             throw std::runtime_error("invalid I/O geometry");
         prepared_.reserve(width);
@@ -109,6 +123,9 @@ class DirectReads {
         void* p = nullptr;
         if (posix_memalign(&p, 4096, width * stride)) throw std::bad_alloc();
         buffers_.reset(p);
+        shared_ = !dedicated && active_read_queue;
+        if (shared_)
+            return;
         const std::string backend =
             std::getenv("ANN_IO_BACKEND") ? std::getenv("ANN_IO_BACKEND") : "libaio";
         const bool sqpoll = std::getenv("ANN_SQPOLL") && std::string(std::getenv("ANN_SQPOLL")) == "1";
@@ -133,6 +150,10 @@ class DirectReads {
         if (rc < 0) error("io_setup", rc);
     }
     ~DirectReads() {
+        if (shared_ && active_read_queue) {
+            while (pending_)
+                active_read_queue->wait_for(this, saved_.size() + 1);
+        }
 #ifdef AISAQ_HAVE_URING
         if (ring_open_) {
             // On a failed search, retire previously submitted reads before freeing their buffers.
@@ -151,15 +172,32 @@ class DirectReads {
     }
     uint8_t* buffer(unsigned slot) { return static_cast<uint8_t*>(buffers_.get()) + slot * stride_; }
     void prepare(unsigned slot, int fd, uint32_t bytes, uint64_t offset) {
-        if (slot >= busy_.size() || busy_[slot] || bytes > stride_)
+        if (slot >= busy_.size() || bytes > stride_)
+            throw std::logic_error("read exceeds slot buffer");
+        prepare_into(slot, fd, bytes, offset, buffer(slot));
+    }
+    void prepare_into(unsigned slot, int fd, uint32_t bytes, uint64_t offset, uint8_t* destination) {
+        if (slot >= busy_.size() || busy_[slot] || !destination)
             throw std::logic_error("busy or invalid read slot");
         busy_[slot] = true;
-        requests_[slot] = {fd, bytes, offset};
+        requests_[slot] = {fd, bytes, offset, destination};
         prepared_.push_back(slot);
     }
     unsigned submit() {
         unsigned total = prepared_.size();
         if (!total) return 0;
+        if (shared_) {
+            if (!active_read_queue)
+                throw std::logic_error("query queue has no driver");
+            for (unsigned slot : prepared_) {
+                const auto& r = requests_[slot];
+                active_read_queue->stage(this, slot, r.fd, r.bytes, r.offset, r.destination);
+                ++pending_;
+            }
+            prepared_.clear();
+            active_read_queue->logical_flush();
+            return 1; // logical flush; the worker records actual kernel submissions separately
+        }
         for (unsigned i = 0; i < total; ++i) {
             unsigned slot = prepared_[i];
             auto& r = requests_[slot];
@@ -167,24 +205,33 @@ class DirectReads {
             if (ring_open_) {
                 auto sqe = io_uring_get_sqe(&ring_);
                 if (!sqe) throw std::logic_error("unexpected full SQ");
-                io_uring_prep_read(sqe, r.fd, buffer(slot), r.bytes, r.offset);
+                io_uring_prep_read(sqe, r.fd, r.destination, r.bytes, r.offset);
                 io_uring_sqe_set_data64(sqe, slot);
                 continue;
             }
 #endif
-            io_prep_pread(&blocks_[slot], r.fd, buffer(slot), r.bytes, r.offset);
+            io_prep_pread(&blocks_[slot], r.fd, r.destination, r.bytes, r.offset);
             blocks_[slot].data = reinterpret_cast<void*>(uintptr_t(slot));
             pointers_[i] = &blocks_[slot];
         }
         unsigned sent = 0, calls = 0;
         while (sent < total) {
             int rc;
+#ifdef AISAQ_SUBMIT_PROFILE
+            const auto started = std::chrono::steady_clock::now();
+#endif
 #ifdef AISAQ_HAVE_URING
             if (ring_open_)
                 rc = io_uring_submit(&ring_);
             else
 #endif
                 rc = io_submit(aio_, total - sent, pointers_.data() + sent);
+#ifdef AISAQ_SUBMIT_PROFILE
+            kernel_submit_profile.nanoseconds += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                     std::chrono::steady_clock::now() - started)
+                                                     .count();
+            ++kernel_submit_profile.calls;
+#endif
             ++calls;
             if (rc == -EINTR) continue;
             if (rc == -EAGAIN && pending_) {
@@ -205,8 +252,20 @@ class DirectReads {
         prepared_.clear();
         return calls;
     }
+    unsigned available() const { return saved_.size(); }
+    void deliver(unsigned slot) { completed(slot, requests_.at(slot).bytes, saved_); }
     void reap(unsigned minimum, std::vector<unsigned>& out) {
         out.clear();
+        if (shared_) {
+            if (minimum > saved_.size() + pending_)
+                throw std::logic_error("invalid cooperative completion count");
+            while (saved_.size() < minimum)
+                active_read_queue->wait_for(this, minimum);
+            out.swap(saved_);
+            for (unsigned s : out)
+                busy_[s] = false;
+            return;
+        }
         out.insert(out.end(), saved_.begin(), saved_.end());
         saved_.clear();
         const unsigned need = out.size() < minimum ? minimum - out.size() : 0;

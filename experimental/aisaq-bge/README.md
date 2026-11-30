@@ -126,3 +126,19 @@ done
 ```
 
 Tests use short synthetic graphs with variable degree, boundary-crossing IDs, legacy records, cache hits and misses, and successive empty and short result lists. Add `--pivots48 FILE --pivots56 FILE` for the FP16 graph variants. `--work /tmp --large-offset` also follows edges across 16 TiB and to row 9,999,999,999 of a sparse 40.96 TB file. Use a filesystem with a sufficient maximum file offset for this fixture. To compare fused and materialized L2 kernels, build `tests/kernel_bench.cpp` with the same ARM target and pin it to a single core.
+
+## Physical layout, degree and interleaved queries
+
+The compact search can read blocks of `ANN_BLOCK_PAGES=1|2|4`. With two or four pages, it retains up to 16 extra pages per active query and attaches outstanding requests for the same block to one read. The search expands only nodes selected by its graph frontier. `ANN_BLOCK_POLICY=demand` with two pages coalesces adjacent partners only when both were selected for the current refill. The scheduler CSV includes private page hits, joined requests, actual graph pages and logical node expansions.
+
+`tools/io_layout.py reorder SOURCE PARTITION HOT_IDS OUTPUT` consumes a full two- or four-record Starling partition of a zero-based R32 SQ64 graph. It permutes complete records, rewrites edges and the entry, and emits the translated static cache list at `OUTPUT.hot`. Every record keeps its original ID for result export and FP32 reranking. The BGELAY03 header also carries the maximum degree. The SQ64 importer accepts a genuine DiskANN topology and preserves its per-node degree and the selected PQ codebook.
+
+```bash
+build/pack disk-sq64-template R40_disk.index BASE_pq_compressed.bin ORIGINAL.sq64 R40.sq64
+build/pack disk-sq64-u8 DINO_disk.index DINO_pq_compressed.bin DINO.sq64
+python3 tools/io_layout.py dino-inputs DINO_pq_pivots.bin QUERIES.u8bin OUTPUT_DIR
+```
+
+For native uint8 coordinates set `RR_C=0`. The full vector is already present on the graph page, with scale 1 and offset 0. For multiple entry points provide aligned tables through `ANN_ENTRY_IDS` and `ANN_ENTRY_CENTERS`. The tables use the DiskANN matrix header and contain 32-bit IDs and 1,024-dimensional FP32 routing vectors in query coordinates. The nearest representative supplies one starting node.
+
+Set `ANN_GROUP=1|4|8` to use independent query contexts on a worker's shared asynchronous queue. `ANN_THREADS` controls OS workers. With eight workers and four query lanes per worker, there are 32 admitted queries. The graph width and rerank width apply separately to each query. `ANN_GROUP_BATCH=0` flushes each lane's submissions immediately on the same shared queue. The benchmark emits the worker's actual kernel submission count, submitted operations and wall time spent in the submission wrapper. For a separate timing run, build with `AISAQ_SUBMIT_PROFILE=1` to emit `api_calls` and `api_ns` around the submission API alone. Query latency starts at admission and includes waits for the worker and SSD.

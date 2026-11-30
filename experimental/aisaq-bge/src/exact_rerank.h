@@ -89,7 +89,6 @@ class ExactReranker {
                     throw std::runtime_error("unaligned FP32 vector pool");
                 count_ = (uint64_t(st.st_size) - base_ - 4096) / stride_ + 1;
             }
-            io_ = std::make_unique<DirectReads>(width_, 4096);
             ranked_.reserve(cap);
             free_.reserve(width_);
             done_.reserve(width_);

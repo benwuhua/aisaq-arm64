@@ -27,6 +27,8 @@ extern "C" void schedule_dump(const char* prefix);
 #include "diskann/linux_aligned_file_reader.h"
 #include "diskann/pq_flash_aisaq_index.h"
 #include "exact_rerank.h"
+#include "query_group.h"
+#include <atomic>
 
 unsigned schedule_setup(const char* prefix, unsigned width);
 void compact_search(const float* query, size_t k, size_t limit, int64_t* ids, float* distances,
@@ -160,18 +162,29 @@ int search(int argc, char** argv) {
     std::vector<float> distances(ids.size());
     std::vector<diskann::QueryStats> stats(shape.rows);
     std::vector<double> wall_us(shape.rows);
-    std::vector<std::array<double, 12>> counters(shape.rows);
+    std::vector<std::array<double, 17>> counters(shape.rows);
     std::exception_ptr failure;
     const size_t cap = option_u64("RR_C", 0);
     const unsigned width = bounded_width("RR_WIDTH", 2);
     if (cap > depth) throw std::runtime_error("RR_C exceeds L");
+    const auto group_arg = option_u64("ANN_GROUP", 0);
+    if (group_arg > 8)
+        throw std::runtime_error("query group exceeds eight lanes");
+    const unsigned group = unsigned(group_arg);
+    if (group && (!packed_width || group * std::max(width, window_width) > DirectReads::max_width))
+        throw std::runtime_error("unsupported compact query group");
+    const unsigned lanes = std::max(1U, group);
+    const bool group_batch = option_u64("ANN_GROUP_BATCH", 1) != 0;
+    std::vector<std::unique_ptr<QueryGroup>> groups(search_threads);
+    std::vector<SubmissionTotals> group_stats(search_threads);
+    std::vector<KernelSubmitProfile> kernel_profile(search_threads);
     std::vector<std::unique_ptr<ExactReranker>> workers;
-    for (size_t t = 0; t < search_threads; ++t)
+    for (size_t t = 0; t < size_t(search_threads) * lanes; ++t)
         workers.emplace_back(new ExactReranker(std::getenv("RR_POOL"), option_u64("RR_OFFSET", 0),
                                                option_u64("RR_STRIDE", 0), width, cap));
     std::vector<RerankStats> rerank_stats(shape.rows);
     auto run_row = [&](uint32_t row, diskann::QueryStats& graph_stats, RerankStats& rr) {
-        ExactReranker& worker = *workers.at(omp_get_thread_num());
+        ExactReranker& worker = *workers.at(omp_get_thread_num() * lanes + active_query_lane);
         const float* query = queries.data() + size_t{row} * shape.dim;
         int64_t* out_ids = ids.data() + size_t{row} * top_k;
         float* out_dist = distances.data() + size_t{row} * top_k;
@@ -184,40 +197,58 @@ int search(int argc, char** argv) {
             index->aisaq_cached_beam_search(query, requested, depth, candidate_ids, candidate_dist,
                                             window_width, false, &graph_stats, nullptr, nullptr, -1.0f,
                                             &config);
-        if (cap) worker.run(query, out_ids, out_dist, rr);
+        if (cap)
+            worker.run(query, out_ids, out_dist, rr);
     };
-    const uint32_t warmup = std::min(shape.rows, std::max(32U, 2 * search_threads));
-#pragma omp parallel for num_threads(search_threads) schedule(dynamic, 1)
-    for (uint32_t row = 0; row < warmup; ++row) {
-        try {
-            diskann::QueryStats warm{};
-            RerankStats rr{};
-            schedule_reset(row, 0);
-            run_row(row, warm, rr);
-        } catch (...) {
+    const uint32_t warmup = std::min(shape.rows, std::max(32U, 2 * search_threads * lanes));
+    auto phase = [&](uint32_t count, bool measure) {
+        std::atomic<uint32_t> next{0};
+#pragma omp parallel num_threads(search_threads)
+        {
+            const unsigned tid = omp_get_thread_num();
+            kernel_submit_profile = {};
+            auto stream = [&]() {
+                for (;;) {
+                    uint32_t row = next.fetch_add(1, std::memory_order_relaxed);
+                    if (row >= count)
+                        break;
+                    schedule_reset(row, measure);
+                    if (measure) {
+                        const auto started = Clock::now();
+                        run_row(row, stats[row], rerank_stats[row]);
+                        wall_us[row] =
+                            std::chrono::duration<double, std::micro>(Clock::now() - started).count();
+                        schedule_collect(counters[row].data(), counters[row].size());
+                    } else {
+                        diskann::QueryStats warm{};
+                        RerankStats rr{};
+                        run_row(row, warm, rr);
+                    }
+                }
+            };
+            try {
+                if (group) {
+                    if (!groups[tid])
+                        groups[tid] =
+                            std::make_unique<QueryGroup>(group, std::max(width, window_width), group_batch);
+                    group_stats[tid] = groups[tid]->run(stream);
+                } else
+                    stream();
+                kernel_profile[tid] = kernel_submit_profile;
+            } catch (...) {
 #pragma omp critical(aisaq_failure)
-            if (!failure) failure = std::current_exception();
+                if (!failure)
+                    failure = std::current_exception();
+            }
         }
-    }
-    if (failure) std::rethrow_exception(failure);
+        if (failure)
+            std::rethrow_exception(failure);
+    };
+    phase(warmup, false);
     const auto before = read_bytes();
     capture_window();
     const auto begin = Clock::now();
-#pragma omp parallel for num_threads(search_threads) schedule(dynamic, 1)
-    for (uint32_t row = 0; row < shape.rows; ++row) {
-        try {
-            schedule_reset(row, 1);
-            const auto started = Clock::now();
-            run_row(row, stats[row], rerank_stats[row]);
-            wall_us[row] = std::chrono::duration<double, std::micro>(Clock::now() - started).count();
-            schedule_collect(counters[row].data(), counters[row].size());
-        } catch (...) {
-#pragma omp critical(aisaq_failure)
-            if (!failure) {
-                failure = std::current_exception();
-            }
-        }
-    }
+    phase(shape.rows, true);
     const auto elapsed = std::chrono::duration<double>(Clock::now() - begin).count();
     capture_window();
     const auto after = read_bytes();
@@ -229,7 +260,8 @@ int search(int argc, char** argv) {
     std::ofstream sample_file(output + ".schedule.csv");
     sample_file
         << "query_row,submitted,reaped,peak_depth,submit_calls,getevents_calls,joint_pairs,multi_reads,"
-           "multi_calls,processed_with_pending,singleton_submits,returned_completions,double_harvests\n";
+           "multi_calls,processed_with_pending,singleton_submits,returned_completions,double_harvests,"
+           "prefetch_hits,joined_reads,graph_pages,extra_pages,expansions\n";
     sample_file << std::setprecision(17);
     for (size_t row = 0; row < counters.size(); ++row) {
         sample_file << row;
@@ -248,7 +280,7 @@ int search(int argc, char** argv) {
         rerank_reads += rr.reads;
         rerank_batches += rr.batches;
         reported_bytes += rr.bytes;
-        reported_bytes += uint64_t{4096} * (s.n_4k + 2 * s.n_8k + 3 * s.n_12k);
+        reported_bytes += uint64_t{4096} * uint64_t(counters[row][14]);
         csv << row << ',' << wall_us[row] << ',' << s.total_us << ',' << s.io_us << ',' << s.cpu_us << ','
             << s.n_ios << ',' << s.n_4k << ',' << s.n_8k << ',' << s.n_12k << ',' << s.n_cache_hits << ','
             << s.n_hops << ',' << rr.reads << ',' << rr.batches << ',' << rr.microseconds << ',' << rr.bytes
@@ -266,13 +298,26 @@ int search(int argc, char** argv) {
     }
     std::sort(wall_us.begin(), wall_us.end());
     const auto percentile = [&](double quantile) { return wall_us[std::ceil(shape.rows * quantile) - 1]; };
+    KernelSubmitProfile api{};
+    for (const auto& m : kernel_profile) {
+        api.calls += m.calls;
+        api.nanoseconds += m.nanoseconds;
+    }
+    SubmissionTotals kernel{};
+    for (const auto& m : group_stats) {
+        kernel.calls += m.calls;
+        kernel.sqes += m.sqes;
+        kernel.nanoseconds += m.nanoseconds;
+    }
     std::cout << std::setprecision(12) << "BENCH_AISAQ L=" << depth << " queries=" << shape.rows
-              << " qps=" << shape.rows / elapsed << " p50_ms=" << percentile(.50) / 1000
-              << " p99_ms=" << percentile(.99) / 1000 << " RR_C=" << cap << " RR_WIDTH=" << width
-              << " rerank_reads=" << rerank_reads << " rerank_batches=" << rerank_batches
-              << " io_bytes=" << reported_bytes << " storage_read_bytes=" << after - before
-              << " rss_before_load_kib=" << rss_before_load << " rss_after_load_kib=" << rss_after_load
-              << " rss_after_search_kib=" << rss_kib()
+              << " api_calls=" << api.calls << " api_ns=" << api.nanoseconds
+              << " kernel_submits=" << kernel.calls << " submitted_sqes=" << kernel.sqes
+              << " submit_ns=" << kernel.nanoseconds << " qps=" << shape.rows / elapsed
+              << " p50_ms=" << percentile(.50) / 1000 << " p99_ms=" << percentile(.99) / 1000
+              << " RR_C=" << cap << " RR_WIDTH=" << width << " rerank_reads=" << rerank_reads
+              << " rerank_batches=" << rerank_batches << " io_bytes=" << reported_bytes
+              << " storage_read_bytes=" << after - before << " rss_before_load_kib=" << rss_before_load
+              << " rss_after_load_kib=" << rss_after_load << " rss_after_search_kib=" << rss_kib()
               << " pq_chunks=" << (index ? index->get_n_chunks() : packed_width)
               << " max_node_len=" << (index ? index->get_max_node_len() : 4096) << '\n';
     return 0;

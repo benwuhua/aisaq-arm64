@@ -180,9 +180,10 @@ int search(int argc, char** argv) {
     double alpha = 0.7;
     if (prefetch_slots) {
         const char* backend = std::getenv("ANN_IO_BACKEND");
+        const char* schedule = std::getenv("ANN_SCHEDULE");
         const char* block = std::getenv("ANN_BLOCK_PAGES");
         if (!cap || !packed_width || group || !backend || std::strcmp(backend, "uring") ||
-            std::strcmp(std::getenv("ANN_SCHEDULE"), "rolling") || (block && std::strcmp(block, "1")) ||
+            !schedule || std::strcmp(schedule, "rolling") || (block && std::strcmp(block, "1")) ||
             window_width < 2 || width > total_limit ||
             window_width + std::max(width, prefetch_slots) > DirectReads::max_width)
             throw std::runtime_error("RR_PREFETCH requires single-page compact rolling io_uring with valid credits");

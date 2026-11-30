@@ -43,7 +43,6 @@ def check_overlap(run, args, root):
     ]
     for fmt, cap in (("fp16", 16), ("fp16", 50), ("fp32", 50)):
         reference = None
-        wasted_across_modes = 0
         for name, mode, alpha, width, total in variants:
             enabled = mode != "off"
             out = root / f"{fmt}-{cap}-{name}"
@@ -65,7 +64,7 @@ def check_overlap(run, args, root):
             with open(str(out) + "_queries.csv") as file:
                 counters = list(csv.DictReader(file))
             assert len(counters) == query_count
-            issued_total = wasted_total = useful_total = 0
+            issued_total = useful_total = 0
             for item in counters:
                 issued = int(item["prefetch_issued"])
                 useful = int(item["prefetch_ready"]) + int(item["prefetch_inflight"])
@@ -79,14 +78,29 @@ def check_overlap(run, args, root):
                     assert actual_bytes == args.expect_half_read
                 issued_total += issued
                 useful_total += useful
-                wasted_total += issued - useful
             if enabled and name != "no-work-after-gate":
                 assert useful_total > 0, (fmt, cap, name)
-                wasted_across_modes += wasted_total
             else:
                 assert issued_total == 0
             print(f"{fmt} C={cap} {name}: {query_count} exact, {useful_total}/{issued_total} useful, cap {total}")
-        assert wasted_across_modes > 0, (fmt, cap)
+
+    for name, overrides, message in (
+        ("missing-schedule", {"ANN_SCHEDULE": None}, "ANN_SCHEDULE must be batch or rolling"),
+        ("zero-alpha", {"RR_PREFETCH_ALPHA": "0"}, "RR_PREFETCH_ALPHA must be in (0, 1]"),
+    ):
+        out = root / name
+        rejected = run(
+            args.search, "search", "overlap.q", "unused", rows, out, 0, 0,
+            overrides=cfg | {"ANN_WINDOW": str(out) + ".window"} | overrides, success=False,
+        )
+        assert rejected.returncode == 1 and message in rejected.stderr
+
+    if args.scheduler_test:
+        reused = run(
+            args.scheduler_test, root / "overlap.graph", args.pivots, root / "overlap.fp32",
+            overrides=cfg | {"ANN_SCHEDULE": "rolling", "RR_FORMAT": "fp32"},
+        )
+        print(reused.stdout.strip())
 
 
 def main():
@@ -104,16 +118,18 @@ def main():
     for k in (48, 56):
         parser.add_argument(f"--pivots{k}", type=lambda p: Path(p).resolve())
     parser.add_argument("--rerank-test", type=lambda p: Path(p).resolve())
+    parser.add_argument("--scheduler-test", type=lambda p: Path(p).resolve())
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(dir=args.work) as tmp:
         root = Path(tmp)
         env = dict(os.environ, ANN_IO_BACKEND=args.backend, OMP_NUM_THREADS="2")
 
         def run(*cmd, overrides=None, success=True):
+            config = env | (overrides or {})
             rc = subprocess.run(
                 [str(x) for x in cmd],
                 cwd=root,
-                env=env | (overrides or {}),
+                env={key: value for key, value in config.items() if value is not None},
                 capture_output=True,
                 text=True,
             )

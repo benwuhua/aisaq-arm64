@@ -7,6 +7,31 @@
 static void require(bool ok, const char* message) {
     if (!ok) throw std::runtime_error(message);
 }
+static void check_shared_tail(const char* pool, const float* query, unsigned width, bool extra) {
+    constexpr unsigned first_slot = 2;
+    ExactReranker rr(pool, 0, 0, width, 3);
+    rr.candidates = {5, 4, 1};
+    DirectReads queue(first_slot + std::max(width, 2U), 4096);
+    RerankStats stats;
+    rr.start_prefetch(stats);
+    require(rr.prefetch(queue, first_slot, 2, 5, stats), "could not stage useful prefetch");
+    if (extra)
+        require(rr.prefetch(queue, first_slot, 2, 9, stats), "could not stage discarded prefetch");
+    queue.submit();
+
+    int64_t ids[10];
+    float d[10];
+    rr.run(query, ids, d, stats, &queue, first_slot);
+    require(stats.prefetch_inflight == 1 && !stats.prefetch_ready, "incorrect in-flight coverage");
+    require(stats.reads == 3 + unsigned(extra) && !rr.prefetch_pending(), "incorrect shared rerank reads");
+    require(stats.peak == std::max(width, 2U), "tail did not use spare credits or inherited depth was lost");
+    const int64_t expected[] = {1, 4, 5};
+    for (unsigned i = 0; i < 3; ++i)
+        require(ids[i] == expected[i] && d[i] == 1024.f * ids[i] * ids[i], "shared rerank changed an exact result");
+    for (unsigned i = 3; i < 10; ++i)
+        require(ids[i] == -1 && d[i] == std::numeric_limits<float>::infinity(), "shared rerank leaked stale results");
+}
+
 int main(int argc, char** argv) try {
     if (argc != 2) return 2;
     alignas(64) std::array<float, 1024> query{}, row{};
@@ -52,6 +77,10 @@ int main(int argc, char** argv) try {
             }
         }
     }
+    // Keep one useful read pending, then submit two misses before harvesting it.
+    check_shared_tail(argv[1], query.data(), 3, false);
+    // A speculative slot can extend past a one-credit tail and still needs draining.
+    check_shared_tail(argv[1], query.data(), 1, true);
     std::cout << "distance kernels and successive short, empty and full candidate lists passed\n";
     return 0;
 } catch (const std::exception& e) {

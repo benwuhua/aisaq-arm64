@@ -1,5 +1,7 @@
 // Copyright (c) KIOXIA Corporation. All rights reserved.
 // AiSAQ best-first traversal and full-inline record interpretation are MIT licensed.
+#include <sys/mman.h>
+
 #include <array>
 #include <chrono>
 #include <cmath>

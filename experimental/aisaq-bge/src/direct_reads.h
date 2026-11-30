@@ -34,11 +34,13 @@ inline thread_local unsigned active_query_lane = 0;
 
 // Each slot owns its aligned buffer until the caller consumes its completion.
 class DirectReads {
+    static constexpr uint64_t rerank_tag = uint64_t{1} << 63;
     struct Request {
         int fd;
         uint32_t bytes;
         uint64_t offset;
         uint8_t* destination;
+        bool rerank;
     };
     std::vector<Request> requests_;
     std::vector<unsigned> prepared_, saved_;
@@ -86,7 +88,13 @@ class DirectReads {
                 try {
                     io_uring_for_each_cqe(&ring_, head, cqe) {
                         ++seen;
-                        completed(unsigned(cqe->user_data), cqe->res, out);
+                        const auto token = cqe->user_data;
+                        const auto slot = token & ~rerank_tag;
+                        if (slot >= requests_.size() || requests_[slot].rerank != bool(token & rerank_tag)) {
+                            if (pending_) --pending_;
+                            throw std::runtime_error("invalid tagged direct read completion");
+                        }
+                        completed(unsigned(slot), cqe->res, out);
                     }
                 } catch (...) {
                     io_uring_cq_advance(&ring_, seen);
@@ -171,16 +179,18 @@ class DirectReads {
         if (aio_) io_destroy(aio_);
     }
     uint8_t* buffer(unsigned slot) { return static_cast<uint8_t*>(buffers_.get()) + slot * stride_; }
-    void prepare(unsigned slot, int fd, uint32_t bytes, uint64_t offset) {
+    bool is_rerank(unsigned slot) const { return requests_[slot].rerank; }
+    void prepare(unsigned slot, int fd, uint32_t bytes, uint64_t offset, bool rerank = false) {
         if (slot >= busy_.size() || bytes > stride_)
             throw std::logic_error("read exceeds slot buffer");
-        prepare_into(slot, fd, bytes, offset, buffer(slot));
+        prepare_into(slot, fd, bytes, offset, buffer(slot), rerank);
     }
-    void prepare_into(unsigned slot, int fd, uint32_t bytes, uint64_t offset, uint8_t* destination) {
+    void prepare_into(unsigned slot, int fd, uint32_t bytes, uint64_t offset, uint8_t* destination,
+                      bool rerank = false) {
         if (slot >= busy_.size() || busy_[slot] || !destination)
             throw std::logic_error("busy or invalid read slot");
         busy_[slot] = true;
-        requests_[slot] = {fd, bytes, offset, destination};
+        requests_[slot] = {fd, bytes, offset, destination, rerank};
         prepared_.push_back(slot);
     }
     unsigned submit() {
@@ -206,7 +216,7 @@ class DirectReads {
                 auto sqe = io_uring_get_sqe(&ring_);
                 if (!sqe) throw std::logic_error("unexpected full SQ");
                 io_uring_prep_read(sqe, r.fd, r.destination, r.bytes, r.offset);
-                io_uring_sqe_set_data64(sqe, slot);
+                io_uring_sqe_set_data64(sqe, uint64_t(slot) | (r.rerank ? rerank_tag : 0));
                 continue;
             }
 #endif

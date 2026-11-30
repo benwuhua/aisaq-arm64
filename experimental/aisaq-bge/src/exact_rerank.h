@@ -4,6 +4,7 @@
 #include "l2_neon.h"
 #include <sys/stat.h>
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <limits>
 #include <utility>
@@ -23,6 +24,8 @@ static unsigned bounded_width(const char* key, unsigned fallback) {
 }
 struct RerankStats {
     uint32_t reads = 0, batches = 0, peak = 0;
+    uint32_t final_candidates = 0, prefetch_issued = 0, prefetch_ready = 0, prefetch_inflight = 0;
+    uint32_t total_peak = 0;
     uint64_t bytes = 0;
     double microseconds = 0;
 };
@@ -33,6 +36,15 @@ class ExactReranker {
         size_t candidate;
         unsigned skip;
     };
+    struct Prefetched {
+        int64_t id;
+        float distance = 0;
+        bool ready = false;
+    };
+    static constexpr size_t empty_slot = std::numeric_limits<size_t>::max();
+    std::vector<Prefetched> prefetched_;
+    std::array<Slot, 2> prefetch_slots_;
+    unsigned prefetch_pending_ = 0;
     std::vector<Slot> slots_;
     std::vector<unsigned> free_, done_;
     int fd_ = -1;
@@ -40,6 +52,24 @@ class ExactReranker {
     uint64_t count_ = 0, base_ = 0, stride_ = 0, first_ = 0;
     unsigned width_ = 0, read_bytes_ = 4096;
     bool half_ = false, rolling_ = true;
+
+    auto find_prefetched(int64_t id) const {
+        return std::find_if(prefetched_.begin(), prefetched_.end(),
+                            [=](const Prefetched& x) { return x.id == id; });
+    }
+    unsigned prepare(DirectReads& io, unsigned slot, int64_t id, bool tag, RerankStats& stats) const {
+        if (id < 0 || uint64_t(id) < first_ || uint64_t(id) - first_ >= count_)
+            throw std::runtime_error("graph candidate outside rerank pool");
+        const uint64_t offset = base_ + (uint64_t(id) - first_) * stride_;
+        const unsigned skip = offset % read_bytes_;
+        io.prepare(slot, fd_, read_bytes_, offset - skip, tag);
+        ++stats.reads;
+        stats.bytes += read_bytes_;
+        return skip;
+    }
+    float score(const float* query, const uint8_t* row) const {
+        return half_ ? bge_l2::fp16(query, row) : bge_l2::fp32(query, reinterpret_cast<const float*>(row));
+    }
 
  public:
     std::vector<int64_t> candidates;
@@ -101,9 +131,40 @@ class ExactReranker {
         io_.reset();
         if (fd_ >= 0) close(fd_);
     }
-    void run(const float* query, int64_t* ids, float* distances, RerankStats& stats) {
-        const auto start = std::chrono::steady_clock::now();
+    void start_prefetch(RerankStats& stats) {
+        if (prefetch_pending_) throw std::logic_error("rerank prefetch was not drained");
         stats = {};
+        prefetched_.clear();
+        prefetched_.reserve(candidates.size());
+        prefetch_slots_.fill({empty_slot, 0});
+    }
+    unsigned prefetch_pending() const { return prefetch_pending_; }
+    bool prefetch(DirectReads& io, unsigned first_slot, unsigned width, int64_t id, RerankStats& stats) {
+        if (prefetch_pending_ >= width || prefetched_.size() == candidates.size() ||
+            find_prefetched(id) != prefetched_.end())
+            return false;
+        unsigned slot = 0;
+        while (prefetch_slots_[slot].candidate != empty_slot) ++slot;
+        const unsigned skip = prepare(io, first_slot + slot, id, true, stats);
+        prefetch_slots_[slot] = {prefetched_.size(), skip};
+        prefetched_.push_back({id});
+        ++prefetch_pending_;
+        ++stats.prefetch_issued;
+        stats.peak = std::max(stats.peak, prefetch_pending_);
+        return true;
+    }
+    void complete_prefetch(DirectReads& io, unsigned first_slot, unsigned slot, const float* query) {
+        auto& request = prefetch_slots_.at(slot - first_slot);
+        auto& entry = prefetched_.at(request.candidate);
+        entry.distance = score(query, io.buffer(slot) + request.skip);
+        entry.ready = true;
+        request.candidate = empty_slot;
+        --prefetch_pending_;
+    }
+    void run(const float* query, int64_t* ids, float* distances, RerankStats& stats,
+             DirectReads* shared = nullptr, unsigned first_slot = 0) {
+        const auto start = std::chrono::steady_clock::now();
+        if (!shared) stats = {};
         const auto end = std::find(candidates.begin(), candidates.end(), int64_t{-1});
         const size_t n = end - candidates.begin();
         if (!std::all_of(end, candidates.end(), [](int64_t id) { return id == -1; }))
@@ -114,42 +175,60 @@ class ExactReranker {
                 throw std::runtime_error("graph candidate outside rerank pool");
         }
         ranked_.resize(n);
+        stats.final_candidates = n;
         free_.clear();
         for (unsigned i = width_; i; --i) free_.push_back(i - 1);
         size_t next = 0;
         unsigned pending = 0;
         // A failed query destroys its queue before a subsequent query can reuse any buffer.
-        if (!io_) io_ = std::make_unique<DirectReads>(width_, 4096);
+        if (!shared && !io_) io_ = std::make_unique<DirectReads>(width_, 4096);
+        auto& queue = shared ? *shared : *io_;
         try {
+            if (shared) {
+                for (size_t j = 0; j < n; ++j) {
+                    const auto entry = find_prefetched(candidates[j]);
+                    if (entry == prefetched_.end()) continue;
+                    if (entry->ready) ++stats.prefetch_ready;
+                    else ++stats.prefetch_inflight;
+                }
+                // Unused requests also own their buffer until the CQE has been consumed.
+                while (prefetch_pending_) {
+                    queue.reap(1, done_);
+                    for (unsigned s : done_) complete_prefetch(queue, first_slot, s, query);
+                }
+            }
             while (next < n || pending) {
                 if (rolling_ || !pending) {
                     while (next < n && !free_.empty()) {
+                        if (shared) {
+                            const auto entry = find_prefetched(candidates[next]);
+                            if (entry != prefetched_.end()) {
+                                ranked_[next++] = {entry->distance, entry->id};
+                                continue;
+                            }
+                        }
                         unsigned s = free_.back();
                         free_.pop_back();
-                        uint64_t offset = base_ + (uint64_t(candidates[next]) - first_) * stride_;
-                        unsigned skip = offset % read_bytes_;
+                        unsigned skip = prepare(queue, first_slot + s, candidates[next], shared, stats);
                         slots_[s] = {next++, skip};
-                        io_->prepare(s, fd_, read_bytes_, offset - skip);
                         ++pending;
-                        ++stats.reads;
-                        stats.bytes += read_bytes_;
                     }
-                    stats.batches += io_->submit();
+                    stats.batches += queue.submit();
                     stats.peak = std::max(stats.peak, pending);
                 }
-                io_->reap(rolling_ ? 1 : pending, done_);
-                for (unsigned s : done_) {
+                if (!pending) break;
+                queue.reap(rolling_ ? 1 : pending, done_);
+                for (unsigned buffer : done_) {
+                    const unsigned s = buffer - first_slot;
                     auto slot = slots_[s];
-                    const auto* v = io_->buffer(s) + slot.skip;
-                    float d = half_ ? bge_l2::fp16(query, v)
-                                    : bge_l2::fp32(query, reinterpret_cast<const float*>(v));
+                    const float d = score(query, queue.buffer(buffer) + slot.skip);
                     ranked_[slot.candidate] = {d, candidates[slot.candidate]};
                     free_.push_back(s);
                     --pending;
                 }
             }
         } catch (...) {
-            io_.reset();
+            if (!shared) io_.reset();
             throw;
         }
         size_t k = std::min<size_t>(10, n);
@@ -162,5 +241,15 @@ class ExactReranker {
         std::fill(distances + k, distances + 10, std::numeric_limits<float>::infinity());
         stats.microseconds =
             std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
+        stats.total_peak = std::max(stats.total_peak, stats.peak);
     }
+};
+
+struct RerankOverlap {
+    ExactReranker& worker;
+    RerankStats& stats;
+    int64_t* ids;
+    float* distances;
+    unsigned slots, total_limit, tail_width;
+    double alpha;
 };

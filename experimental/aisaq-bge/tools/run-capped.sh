@@ -15,10 +15,16 @@ else
 fi
 group=$(mktemp -d "$root/aisaq-bge.XXXXXX")
 cleanup() {
+    local files
     if [[ $mode == v2 ]]; then
-        cat "$group/memory.peak" "$group/memory.events" >&2
+        files=("$group/memory.peak" "$group/memory.events")
     else
-        cat "$group/memory.max_usage_in_bytes" "$group/memory.failcnt" >&2
+        files=("$group/memory.max_usage_in_bytes" "$group/memory.failcnt")
+    fi
+    if [[ -n ${AISAQ_CGROUP_STATS:-} ]]; then
+        cat "${files[@]}" > "$AISAQ_CGROUP_STATS"
+    else
+        cat "${files[@]}" >&2
     fi
     rmdir "$group"
 }

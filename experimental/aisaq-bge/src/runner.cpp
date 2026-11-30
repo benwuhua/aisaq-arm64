@@ -32,7 +32,7 @@ extern "C" void schedule_dump(const char* prefix);
 
 unsigned schedule_setup(const char* prefix, unsigned width);
 void compact_search(const float* query, size_t k, size_t limit, int64_t* ids, float* distances,
-                    diskann::QueryStats& stats);
+                    diskann::QueryStats& stats, RerankOverlap* overlap = nullptr);
 
 // The packaged Knowhere engine owns the implementation and worker pools.
 namespace knowhere {
@@ -171,6 +171,30 @@ int search(int argc, char** argv) {
     if (group_arg > 8)
         throw std::runtime_error("query group exceeds eight lanes");
     const unsigned group = unsigned(group_arg);
+    const std::string prefetch = std::getenv("RR_PREFETCH") ? std::getenv("RR_PREFETCH") : "off";
+    if (prefetch != "off" && prefetch != "shared" && prefetch != "extra")
+        throw std::runtime_error("RR_PREFETCH must be off, shared, or extra");
+    const unsigned prefetch_slots = prefetch == "shared" ? 1 : prefetch == "extra" ? 2 : 0;
+    const unsigned total_limit = window_width + (prefetch == "extra" ? prefetch_slots : 0);
+    const bool verify_prefetch = option_u64("RR_PREFETCH_VERIFY", 0) != 0;
+    double alpha = 0.7;
+    if (prefetch_slots) {
+        const char* backend = std::getenv("ANN_IO_BACKEND");
+        const char* block = std::getenv("ANN_BLOCK_PAGES");
+        if (!cap || !packed_width || group || !backend || std::strcmp(backend, "uring") ||
+            std::strcmp(std::getenv("ANN_SCHEDULE"), "rolling") || (block && std::strcmp(block, "1")) ||
+            window_width < 2 || width > total_limit ||
+            window_width + std::max(width, prefetch_slots) > DirectReads::max_width)
+            throw std::runtime_error("RR_PREFETCH requires single-page compact rolling io_uring with valid credits");
+        if (const char* value = std::getenv("RR_PREFETCH_ALPHA")) {
+            size_t consumed;
+            alpha = std::stod(value, &consumed);
+            if (value[consumed] || !(alpha > 0 && alpha <= 1))
+                throw std::runtime_error("RR_PREFETCH_ALPHA must be in (0, 1]");
+        }
+    } else if (verify_prefetch) {
+        throw std::runtime_error("RR_PREFETCH_VERIFY requires an enabled prefetch mode");
+    }
     if (group && (!packed_width || group * std::max(width, window_width) > DirectReads::max_width))
         throw std::runtime_error("unsupported compact query group");
     const unsigned lanes = std::max(1U, group);
@@ -191,13 +215,27 @@ int search(int argc, char** argv) {
         const size_t requested = cap ? cap : top_k;
         auto* candidate_ids = cap ? worker.candidates.data() : out_ids;
         auto* candidate_dist = cap ? worker.estimates.data() : out_dist;
-        if (packed_width)
+        if (prefetch_slots) {
+            RerankOverlap overlap{worker, rr, out_ids, out_dist, prefetch_slots, total_limit, width, alpha};
+            compact_search(query, requested, depth, candidate_ids, candidate_dist, graph_stats, &overlap);
+            if (verify_prefetch) {
+                // The oracle reranks the same fixed candidate set without any prefetched scores.
+                std::array<int64_t, top_k> reference_ids;
+                std::array<float, top_k> reference_distances;
+                RerankStats reference;
+                worker.run(query, reference_ids.data(), reference_distances.data(), reference);
+                if (std::memcmp(out_ids, reference_ids.data(), sizeof(reference_ids)) ||
+                    std::memcmp(out_dist, reference_distances.data(), sizeof(reference_distances)))
+                    throw std::runtime_error("overlapped rerank differs from fixed-candidate reference at query " +
+                                             std::to_string(row));
+            }
+        } else if (packed_width)
             compact_search(query, requested, depth, candidate_ids, candidate_dist, graph_stats);
         else
             index->aisaq_cached_beam_search(query, requested, depth, candidate_ids, candidate_dist,
                                             window_width, false, &graph_stats, nullptr, nullptr, -1.0f,
                                             &config);
-        if (cap)
+        if (cap && !prefetch_slots)
             worker.run(query, out_ids, out_dist, rr);
     };
     const uint32_t warmup = std::min(shape.rows, std::max(32U, 2 * search_threads * lanes));
@@ -272,7 +310,8 @@ int search(int argc, char** argv) {
     if (!sample_file) throw std::runtime_error("Could not write scheduler counters");
     std::ofstream csv(output + "_queries.csv");
     csv << "query_row,latency_us,total_us,io_us,cpu_us,io_requests,reads_4k,reads_8k,reads_12k,cache_hits,"
-           "hops,rerank_reads,rerank_batches,rerank_us,rerank_bytes,rerank_peak\n";
+           "hops,rerank_reads,rerank_batches,rerank_us,rerank_bytes,rerank_peak,"
+           "rerank_candidates,prefetch_issued,prefetch_ready,prefetch_inflight,total_io_peak\n";
     uint64_t reported_bytes = 0, rerank_reads = 0, rerank_batches = 0;
     for (uint32_t row = 0; row < shape.rows; ++row) {
         const auto& s = stats[row];
@@ -284,7 +323,9 @@ int search(int argc, char** argv) {
         csv << row << ',' << wall_us[row] << ',' << s.total_us << ',' << s.io_us << ',' << s.cpu_us << ','
             << s.n_ios << ',' << s.n_4k << ',' << s.n_8k << ',' << s.n_12k << ',' << s.n_cache_hits << ','
             << s.n_hops << ',' << rr.reads << ',' << rr.batches << ',' << rr.microseconds << ',' << rr.bytes
-            << ',' << rr.peak << '\n';
+            << ',' << rr.peak << ',' << rr.final_candidates << ',' << rr.prefetch_issued
+            << ',' << rr.prefetch_ready << ',' << rr.prefetch_inflight
+            << ',' << std::max(uint64_t(rr.total_peak), uint64_t(counters[row][2])) << '\n';
     }
     std::ofstream id_file(output + "_ids.i64", std::ios::binary);
     id_file.write(reinterpret_cast<const char*>(ids.data()), ids.size() * sizeof(int64_t));
@@ -315,6 +356,8 @@ int search(int argc, char** argv) {
               << " submit_ns=" << kernel.nanoseconds << " qps=" << shape.rows / elapsed
               << " p50_ms=" << percentile(.50) / 1000 << " p99_ms=" << percentile(.99) / 1000
               << " RR_C=" << cap << " RR_WIDTH=" << width << " rerank_reads=" << rerank_reads
+              << " RR_PREFETCH=" << prefetch << " RR_PREFETCH_ALPHA=" << alpha
+              << " verified_queries=" << (verify_prefetch ? shape.rows : 0)
               << " rerank_batches=" << rerank_batches << " io_bytes=" << reported_bytes
               << " storage_read_bytes=" << after - before << " rss_before_load_kib=" << rss_before_load
               << " rss_after_load_kib=" << rss_after_load << " rss_after_search_kib=" << rss_kib()

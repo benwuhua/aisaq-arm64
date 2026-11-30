@@ -2,6 +2,7 @@
 // AiSAQ best-first traversal and full-inline record interpretation are MIT licensed.
 #include "compact_format.h"
 #include "direct_reads.h"
+#include "exact_rerank.h"
 #include "hot_nodes.h"
 #include "l2_neon.h"
 #include "diskann/aisaq.h"
@@ -9,6 +10,7 @@
 #include "diskann/pq_flash_aisaq_index.h"
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <deque>
 #include <limits>
 #include <mutex>
@@ -154,6 +156,7 @@ struct Frontier {
         } while (cursor < nodes.size() && nodes[cursor].expanded);
         return true;
     }
+    bool has_candidate() const { return cursor < nodes.size(); }
 };
 enum class State { free, pending, following, ready };
 class PageCache {
@@ -201,10 +204,11 @@ struct Worker {
     std::vector<unsigned> completions, selected;
     std::deque<unsigned> ready;
     tsl::robin_set<uint64_t> visited;
-    std::vector<Node> ranked;
-    Worker(unsigned width, unsigned bytes, unsigned block)
-        : io(width, bytes * block), cache(block > 1), held(block > 1 ? width * 4096 : 0), slots(width) {
-        completions.reserve(width);
+    std::vector<Node> ranked, prefetch_top;
+    Worker(unsigned width, unsigned bytes, unsigned block, unsigned rerank_slots)
+        : io(width + rerank_slots, bytes * block), cache(block > 1),
+          held(block > 1 ? width * 4096 : 0), slots(width) {
+        completions.reserve(width + rerank_slots);
         selected.reserve(width);
     }
 };
@@ -212,17 +216,26 @@ static thread_local std::array<std::unique_ptr<Worker>, 8> workers;
 
 template <typename Score>
 static void traverse(const float* lut, uint64_t entry, float entry_dist, size_t limit, size_t k,
-                     int64_t* ids, float* distances, diskann::QueryStats& stats, Score score) {
+                     int64_t* ids, float* distances, diskann::QueryStats& stats, Score score,
+                     RerankOverlap* overlap = nullptr, const float* query = nullptr) {
     const auto& opt = *options;
     const unsigned bytes = opt.packed ? 4096 : 8192;
     auto& worker = workers.at(active_query_lane);
     if (!worker)
-        worker = std::make_unique<Worker>(opt.width, bytes, opt.block);
+        worker = std::make_unique<Worker>(
+            opt.width, bytes, opt.block, overlap ? std::max(overlap->slots, overlap->tail_width) : 0);
     auto& w = *worker;
     auto& metric = query_counters().values;
     Frontier frontier(limit);
     frontier.insert(entry, entry_dist);
     w.ranked.clear();
+    w.prefetch_top.clear();
+    const auto by_distance = [](const Node& a, const Node& b) { return a.distance < b.distance; };
+    const size_t gate = overlap ? size_t(std::ceil(overlap->alpha * limit)) : 0;
+    if (overlap) {
+        overlap->worker.start_prefetch(overlap->stats);
+        w.prefetch_top.reserve(k + 1);
+    }
     w.cache.reset();
     w.visited.clear();
     w.visited.insert(entry);
@@ -231,6 +244,20 @@ static void traverse(const float* lut, uint64_t entry, float entry_dist, size_t 
     uint64_t first = 0;
     auto fill = [&]() {
         unsigned chosen = 0, reads = 0;
+        unsigned prefetch_reads = 0, graph_limit = opt.width;
+        if (overlap) {
+            auto& rerank = overlap->worker;
+            auto& rr = overlap->stats;
+            if (rr.prefetch_issued < k && (pending || !w.ready.empty() || frontier.has_candidate())) {
+                const unsigned width = std::min(overlap->slots, overlap->total_limit - pending);
+                for (const auto& candidate : w.prefetch_top) {
+                    if (rerank.prefetch_pending() == width || rr.prefetch_issued == k) break;
+                    prefetch_reads += rerank.prefetch(w.io, opt.width, width, candidate.id, rr);
+                }
+            }
+            // Shared mode loans a graph credit only while a rerank read holds it.
+            graph_limit = std::min(graph_limit, overlap->total_limit - rerank.prefetch_pending());
+        }
         w.selected.clear();
         if (opt.demand_pairs) {
             for (unsigned s = 0; s < opt.width; ++s) {
@@ -243,6 +270,7 @@ static void traverse(const float* lut, uint64_t entry, float entry_dist, size_t 
         }
         for (unsigned position = 0; position < (opt.demand_pairs ? w.selected.size() : opt.width);
              ++position) {
+            if (overlap && pending + reads == graph_limit) break;
             unsigned s = opt.demand_pairs ? w.selected[position] : position;
             auto& slot = w.slots[s];
             if (slot.state != State::free) continue;
@@ -304,10 +332,14 @@ static void traverse(const float* lut, uint64_t entry, float entry_dist, size_t 
                 ++reads;
             }
         }
-        if (reads) {
+        unsigned calls = 0;
+        if (reads || prefetch_reads) {
             uint64_t start = now_ns();
-            unsigned calls = w.io.submit();
+            calls = w.io.submit();
             stats.io_us += (now_ns() - start) / 1000.;
+            if (prefetch_reads) overlap->stats.batches += calls;
+        }
+        if (reads) {
             metric[3] += calls;
             stats.n_hops += calls;
             pending += reads;
@@ -326,6 +358,11 @@ static void traverse(const float* lut, uint64_t entry, float entry_dist, size_t 
                 first = 0;
             }
         }
+        if (overlap) {
+            const auto total = pending + overlap->worker.prefetch_pending();
+            if (total > overlap->total_limit) throw std::logic_error("mixed read credits exceeded");
+            overlap->stats.total_peak = std::max(overlap->stats.total_peak, total);
+        }
         return chosen;
     };
     auto harvest = [&](unsigned min_events) {
@@ -334,9 +371,13 @@ static void traverse(const float* lut, uint64_t entry, float entry_dist, size_t 
         uint64_t observed = now_ns();
         stats.io_us += (observed - start) / 1000.;
         ++metric[4];
-        metric[10] += w.completions.size();
-        metric[11] += w.completions.size() == 2;
+        unsigned graph_completions = 0;
         for (unsigned s : w.completions) {
+            if (overlap && w.io.is_rerank(s)) {
+                overlap->worker.complete_prefetch(w.io, opt.width, s, query);
+                continue;
+            }
+            ++graph_completions;
             if (w.slots[s].state != State::pending) throw std::logic_error("unexpected graph completion");
             if (pair) {
                 if (!first)
@@ -379,6 +420,8 @@ static void traverse(const float* lut, uint64_t entry, float entry_dist, size_t 
             --pending;
             ++metric[1];
         }
+        metric[10] += graph_completions;
+        metric[11] += graph_completions == 2;
     };
     auto expand = [&](unsigned s) {
         uint64_t start = now_ns();
@@ -391,6 +434,18 @@ static void traverse(const float* lut, uint64_t entry, float entry_dist, size_t 
         if (count > opt.graph.max_degree)
             throw std::runtime_error("invalid degree");
         w.ranked.push_back({opt.packed ? opt.graph.external_id(node, slot.id) : slot.id, score(node)});
+        if (overlap && w.ranked.size() >= gate && overlap->stats.prefetch_issued < k) {
+            auto& top = w.prefetch_top;
+            const auto keep = [&](const Node& candidate) {
+                if (top.size() == k && !by_distance(candidate, top.back())) return;
+                top.insert(std::upper_bound(top.begin(), top.end(), candidate, by_distance), candidate);
+                if (top.size() > k) top.pop_back();
+            };
+            if (w.ranked.size() == gate)
+                for (const auto& candidate : w.ranked) keep(candidate);
+            else
+                keep(w.ranked.back());
+        }
         ++stats.n_cmps;
         ++metric[16];
         const auto* edges = node + (opt.packed ? 16 + opt.graph.vector_bytes() : 4100);
@@ -410,7 +465,11 @@ static void traverse(const float* lut, uint64_t entry, float entry_dist, size_t 
         if (opt.rolling) {
             for (;;) {
                 fill();
-                if (pending) harvest(w.ready.empty() ? 1 : 0);
+                if (pending || (overlap && overlap->worker.prefetch_pending())) {
+                    harvest(pending && w.ready.empty() ? 1 : 0);
+                    // A rerank-only wakeup cannot advance the graph frontier.
+                    while (pending && w.ready.empty()) harvest(1);
+                }
                 if (w.ready.empty()) break;
                 unsigned slot = w.ready.front();
                 w.ready.pop_front();
@@ -429,13 +488,13 @@ static void traverse(const float* lut, uint64_t entry, float entry_dist, size_t 
         worker.reset();
         throw;
     }
-    std::sort(w.ranked.begin(), w.ranked.end(),
-              [](const Node& a, const Node& b) { return a.distance < b.distance; });
+    std::sort(w.ranked.begin(), w.ranked.end(), by_distance);
     const size_t n = std::min(k, w.ranked.size());
     for (size_t i = 0; i < n; ++i) {
         ids[i] = w.ranked[i].id;
         if (distances) distances[i] = w.ranked[i].distance;
     }
+    std::fill(ids + n, ids + k, -1);
     std::fill(ids + n, ids + k, -1);
     if (distances) std::fill(distances + n, distances + k, std::numeric_limits<float>::infinity());
 }
@@ -446,7 +505,7 @@ unsigned schedule_setup(const char* prefix, unsigned width) {
     return schedio::options->packed ? schedio::options->graph.width : 0;
 }
 void compact_search(const float* query, size_t k, size_t limit, int64_t* ids, float* distances,
-                    diskann::QueryStats& stats) {
+                    diskann::QueryStats& stats, RerankOverlap* overlap) {
     const auto start = schedio::now_ns();
     auto& opt = *schedio::options;
     static thread_local std::array<std::vector<float>, 8> tables;
@@ -470,8 +529,17 @@ void compact_search(const float* query, size_t k, size_t limit, int64_t* ids, fl
         if (opt.graph.width != 64)
             return bge_l2::fp16(query, p + 16);
         return bge_l2::sq8(query, p + 16, compact::load<float>(p + 8), compact::load<float>(p + 12));
-    });
+    }, overlap, query);
     stats.total_us = (schedio::now_ns() - start) / 1000.;
+    if (overlap) {
+        auto& worker = schedio::workers.at(active_query_lane);
+        try {
+            overlap->worker.run(query, overlap->ids, overlap->distances, overlap->stats, &worker->io, opt.width);
+        } catch (...) {
+            worker.reset();
+            throw;
+        }
+    }
 }
 
 namespace diskann {

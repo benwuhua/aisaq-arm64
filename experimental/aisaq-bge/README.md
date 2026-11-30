@@ -95,7 +95,46 @@ All three streams are headerless and in row order. Each vector is 1,024 little-e
 
 ## Rerank pools and scheduling
 
-`RR_C` is the maximum number of graph candidates read per query. Values from 1 through L are supported, and zero disables reranking. Only returned candidates are read and ranked. If fewer than ten exist, remaining IDs are −1 with infinite distance. `RR_WIDTH` bounds simultaneous rerank reads independently of the graph window. `RR_SCHEDULE=rolling` (default) scores each harvested completion and refills free slots. Use `batch` to wait for an entire group. Both policies start after traversal has finalized the candidate list.
+`RR_C` is the maximum number of graph candidates ranked per query. Values from 1 through L are supported, and zero disables reranking. If fewer than ten exist, remaining IDs are −1 with infinite distance. `RR_WIDTH` bounds simultaneous tail rerank reads. `RR_SCHEDULE=rolling` (default) scores each harvested completion and refills free slots. Use `batch` to wait for an entire group. With `RR_PREFETCH=off` (default), the graph and reranker use separate queues and all rerank reads start after traversal.
+
+#### Graph-overlapped reranking
+
+On single-page compact rolling search with `ANN_IO_BACKEND=uring` and no query grouping, set
+`RR_PREFETCH=shared` to lend one of the graph's I/O credits to rerank. Set `extra` for two additional
+credits. Both share the graph's ring and use it for the remaining tail reads. Set `RR_PREFETCH_ALPHA`
+in (0, 1] (default 0.7). Prefetch starts after `ceil(alpha * L)` graph expansions, only takes
+currently leading expanded candidates, and issues at most `RR_C` speculative reads per query.
+Only the final graph candidates participate in reranking. `rerank_us` measures the tail, including
+draining outstanding speculative reads and reading missing candidates. The query CSV reports the
+number of events issued, the final candidates observed ready or in flight at the graph cutoff, and
+the maximum combined I/O depth.
+
+Run the paired SSD benchmark after placing the R40 graph and exact pool on the same NVMe filesystem.
+Use the same query fbin, DiskANN truth file, static hot list and PQ pivots for all configurations:
+
+```sh
+python3 tools/bench_rerank_overlap.py --search build/search \
+  --graph "$R40_GRAPH" --pivots "$PQ_PIVOTS" --pool "$FP16_POOL" \
+  --queries "$QUERY_FBIN" --truth "$TRUTH_BIN" --hot-ids "$HOT_IDS" \
+  --lock "$BENCHMARK_LOCK" --output "$NEW_OUTPUT_DIR"
+```
+
+The defaults run C=16/50, W=4 for G0/G1/G2 and W=6 for G3, alpha=0.5/0.7/0.85 for G2,
+4/32 threads, L=325, five interleaved rounds, and a 64 MiB cgroup. The default CPU set is 96–127
+and the default block device is `nvme0n1`. An FP32 comparison can use `--format fp32` and
+`--pool-offset 4096 --pool-stride 8192` with the original 8 KiB graph as the exact pool.
+`runs.csv` retains per-round recall, P50/P99 and the graph/tail breakdown, NVMe and process read
+bytes, cgroup and I/O peaks, and the number of result rows differing from paired G0.
+`summary.csv` uses medians, with NVMe deltas calculated within paired rounds.
+
+Each overlap configuration also has a separate `RR_PREFETCH_VERIFY=1` pass. It checks the top ten
+IDs and distances byte for byte against serial reranking of that query's identical final candidates.
+These passes are excluded from performance figures. Completion order can change the graph path in
+rolling search, especially between W=4 and W=6, so the end-to-end G0 difference count is reported
+separately. Coverage is useful ready or in-flight requests divided by final candidates. Usefulness is
+the same numerator divided by prefetch requests. Thresholds are 70% coverage, 80% usefulness and
+strictly less than 2% additional NVMe bytes. P99 and equivalence of the achieved recall remain
+separate deployment decisions.
 
 For an FP16 rerank pool, first materialize the complete row-major file.
 
